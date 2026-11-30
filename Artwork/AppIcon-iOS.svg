@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="55%" stop-color="#1E3A5F"/>
+      <stop offset="100%" stop-color="#0D9488"/>
+    </linearGradient>
+    <linearGradient id="spark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#5EEAD4"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" fill="url(#bg)"/>
+  <!-- Top-left finder -->
+  <path d="M180 244a64 64 0 0 1 64-64h136a64 64 0 0 1 64 64v136a64 64 0 0 1-64 64H244a64 64 0 0 1-64-64zM236 272v80a36 36 0 0 0 36 36h80a36 36 0 0 0 36-36v-80a36 36 0 0 0-36-36h-80a36 36 0 0 0-36 36zM276 300a24 24 0 0 1 24-24h24a24 24 0 0 1 24 24v24a24 24 0 0 1-24 24h-24a24 24 0 0 1-24-24z" fill="#F8FAFC" fill-rule="evenodd"/>
+  <!-- Top-right finder -->
+  <path d="M580 244a64 64 0 0 1 64-64h136a64 64 0 0 1 64 64v136a64 64 0 0 1-64 64H644a64 64 0 0 1-64-64zM636 272v80a36 36 0 0 0 36 36h80a36 36 0 0 0 36-36v-80a36 36 0 0 0-36-36h-80a36 36 0 0 0-36 36zM676 300a24 24 0 0 1 24-24h24a24 24 0 0 1 24 24v24a24 24 0 0 1-24 24h-24a24 24 0 0 1-24-24z" fill="#F8FAFC" fill-rule="evenodd"/>
+  <!-- Bottom-left finder -->
+  <path d="M180 644a64 64 0 0 1 64-64h136a64 64 0 0 1 64 64v136a64 64 0 0 1-64 64H244a64 64 0 0 1-64-64zM236 672v80a36 36 0 0 0 36 36h80a36 36 0 0 0 36-36v-80a36 36 0 0 0-36-36h-80a36 36 0 0 0-36 36zM276 700a24 24 0 0 1 24-24h24a24 24 0 0 1 24 24v24a24 24 0 0 1-24 24h-24a24 24 0 0 1-24-24z" fill="#F8FAFC" fill-rule="evenodd"/>
+  <!-- Stylized bottom-right modules -->
+  <circle cx="624" cy="624" r="44" fill="url(#spark)"/>
+  <circle cx="712" cy="712" r="44" fill="#F8FAFC"/>
+  <rect x="756" y="580" width="88" height="88" rx="28" fill="#F8FAFC"/>
+  <rect x="580" y="756" width="88" height="88" rx="28" fill="#F8FAFC"/>
+  <rect x="756" y="756" width="88" height="88" rx="28" fill="url(#spark)"/>
+  <circle cx="512" cy="512" r="36" fill="url(#spark)"/>
+</svg>

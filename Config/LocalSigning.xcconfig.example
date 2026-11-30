@@ -1,0 +1,5 @@
+// Copy this file to Config/LocalSigning.xcconfig (gitignored) to sign with your
+// own Apple Developer team for physical iOS devices or distribution.
+DEVELOPMENT_TEAM = YOUR_TEAM_ID
+PRODUCT_BUNDLE_IDENTIFIER = com.yourname.VibeQR
+CODE_SIGN_IDENTITY[sdk=macosx*] = Apple Development

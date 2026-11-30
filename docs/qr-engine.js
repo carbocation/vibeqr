@@ -1,0 +1,619 @@
+// Pure, zero-dependency ISO/IEC 18004 QR Code encoder (Versions 1–40, L/M/Q/H).
+// 1:1 mirror of VibeQR/Engine/QREncoder.swift.
+
+export const ErrorCorrectionLevel = Object.freeze({
+  L: { id: 'L', title: 'Low (7%)', formatBits: 1, tableIndex: 0 },
+  M: { id: 'M', title: 'Medium (15%)', formatBits: 0, tableIndex: 1 },
+  Q: { id: 'Q', title: 'Quartile (25%)', formatBits: 3, tableIndex: 2 },
+  H: { id: 'H', title: 'High (30%)', formatBits: 2, tableIndex: 3 },
+});
+
+export const ModuleRole = Object.freeze({
+  DATA: 0,
+  FINDER: 1,
+  SEPARATOR: 2,
+  ALIGNMENT: 3,
+  TIMING: 4,
+  FORMAT: 5,
+  VERSION: 6,
+});
+
+const ALPHANUMERIC_CHARSET = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:';
+
+const ECC_CODEWORDS_PER_BLOCK = [
+  // L
+  [
+    7, 10, 15, 20, 26, 18, 20, 24, 30, 18,
+    20, 24, 26, 30, 22, 24, 28, 30, 28, 28,
+    28, 28, 30, 30, 26, 28, 30, 30, 30, 30,
+    30, 30, 30, 30, 30, 30, 30, 30, 30, 30,
+  ],
+  // M
+  [
+    10, 16, 26, 18, 24, 16, 18, 22, 22, 26,
+    30, 22, 22, 24, 24, 28, 28, 26, 26, 26,
+    26, 28, 28, 28, 28, 28, 28, 28, 28, 28,
+    28, 28, 28, 28, 28, 28, 28, 28, 28, 28,
+  ],
+  // Q
+  [
+    13, 22, 18, 26, 18, 24, 18, 22, 20, 24,
+    28, 26, 24, 20, 30, 24, 28, 28, 26, 30,
+    28, 30, 30, 30, 30, 28, 30, 30, 30, 30,
+    30, 30, 30, 30, 30, 30, 30, 30, 30, 30,
+  ],
+  // H
+  [
+    17, 28, 22, 16, 22, 28, 26, 26, 24, 28,
+    24, 28, 22, 24, 24, 30, 28, 28, 26, 28,
+    30, 24, 30, 30, 30, 30, 30, 30, 30, 30,
+    30, 30, 30, 30, 30, 30, 30, 30, 30, 30,
+  ],
+];
+
+const NUM_ERROR_CORRECTION_BLOCKS = [
+  // L
+  [
+    1, 1, 1, 1, 1, 2, 2, 2, 2, 4,
+    4, 4, 4, 4, 6, 6, 6, 6, 7, 8,
+    8, 9, 9, 10, 12, 12, 12, 13, 14, 15,
+    16, 17, 18, 19, 19, 20, 21, 22, 24, 25,
+  ],
+  // M
+  [
+    1, 1, 1, 2, 2, 4, 4, 4, 5, 5,
+    5, 8, 9, 9, 10, 10, 11, 13, 14, 16,
+    17, 17, 18, 20, 21, 23, 25, 26, 28, 29,
+    31, 33, 35, 37, 38, 40, 43, 45, 47, 49,
+  ],
+  // Q
+  [
+    1, 1, 2, 2, 4, 4, 6, 6, 8, 8,
+    8, 10, 12, 16, 12, 17, 16, 18, 21, 20,
+    23, 23, 25, 27, 29, 34, 34, 35, 38, 40,
+    43, 45, 48, 51, 53, 56, 59, 62, 65, 68,
+  ],
+  // H
+  [
+    1, 1, 2, 4, 4, 4, 5, 6, 8, 8,
+    11, 11, 16, 16, 18, 16, 19, 21, 25, 25,
+    25, 34, 30, 32, 35, 37, 40, 42, 45, 48,
+    51, 54, 57, 60, 63, 66, 70, 74, 77, 81,
+  ],
+];
+
+const MODE_INFO = {
+  numeric: { indicator: 0x1, widths: [10, 12, 14] },
+  alphanumeric: { indicator: 0x2, widths: [9, 11, 13] },
+  byte: { indicator: 0x4, widths: [8, 16, 16] },
+};
+
+function charCountBitWidth(mode, version) {
+  const idx = version <= 9 ? 0 : version <= 26 ? 1 : 2;
+  return MODE_INFO[mode].widths[idx];
+}
+
+export function numRawDataModules(version) {
+  let result = (16 * version + 128) * version + 64;
+  if (version >= 2) {
+    const numAlign = Math.floor(version / 7) + 2;
+    result -= (25 * numAlign - 10) * numAlign - 55;
+    if (version >= 7) {
+      result -= 36;
+    }
+  }
+  return result;
+}
+
+export function dataCodewordsCount(version, eclKey) {
+  const ecl = ErrorCorrectionLevel[eclKey] || ErrorCorrectionLevel.M;
+  const total = Math.floor(numRawDataModules(version) / 8);
+  const eccPerBlock = ECC_CODEWORDS_PER_BLOCK[ecl.tableIndex][version - 1];
+  const blocks = NUM_ERROR_CORRECTION_BLOCKS[ecl.tableIndex][version - 1];
+  return total - eccPerBlock * blocks;
+}
+
+function selectMode(text) {
+  if (/^[0-9]+$/.test(text)) return 'numeric';
+  for (let i = 0; i < text.length; i++) {
+    if (ALPHANUMERIC_CHARSET.indexOf(text[i]) === -1) {
+      return 'byte';
+    }
+  }
+  return 'alphanumeric';
+}
+
+function appendBits(bits, value, length) {
+  for (let i = length - 1; i >= 0; i--) {
+    bits.push(((value >>> i) & 1) !== 0);
+  }
+}
+
+function encodeSegment(text, mode) {
+  const bits = [];
+  if (mode === 'numeric') {
+    for (let i = 0; i < text.length; ) {
+      const rem = text.length - i;
+      if (rem >= 3) {
+        const val = parseInt(text.slice(i, i + 3), 10);
+        appendBits(bits, val, 10);
+        i += 3;
+      } else if (rem === 2) {
+        const val = parseInt(text.slice(i, i + 2), 10);
+        appendBits(bits, val, 7);
+        i += 2;
+      } else {
+        const val = parseInt(text[i], 10);
+        appendBits(bits, val, 4);
+        i += 1;
+      }
+    }
+    return { charCount: text.length, bits };
+  }
+
+  if (mode === 'alphanumeric') {
+    for (let i = 0; i < text.length; ) {
+      if (i + 1 < text.length) {
+        const v1 = ALPHANUMERIC_CHARSET.indexOf(text[i]);
+        const v2 = ALPHANUMERIC_CHARSET.indexOf(text[i + 1]);
+        appendBits(bits, v1 * 45 + v2, 11);
+        i += 2;
+      } else {
+        const v1 = ALPHANUMERIC_CHARSET.indexOf(text[i]);
+        appendBits(bits, v1, 6);
+        i += 1;
+      }
+    }
+    return { charCount: text.length, bits };
+  }
+
+  const utf8Bytes = new TextEncoder().encode(text);
+  for (const byte of utf8Bytes) {
+    appendBits(bits, byte, 8);
+  }
+  return { charCount: utf8Bytes.length, bits };
+}
+
+function rsMultiply(x, y) {
+  let z = 0;
+  for (let i = 7; i >= 0; i--) {
+    z = (z << 1) ^ ((z >>> 7) * 0x11d);
+    z ^= ((y >>> i) & 1) * x;
+  }
+  return z & 0xff;
+}
+
+function rsComputeDivisor(degree) {
+  const result = new Uint8Array(degree);
+  result[degree - 1] = 1;
+  let root = 1;
+  for (let i = 0; i < degree; i++) {
+    for (let j = 0; j < degree; j++) {
+      result[j] = rsMultiply(result[j], root);
+      if (j + 1 < degree) {
+        result[j] ^= result[j + 1];
+      }
+    }
+    root = rsMultiply(root, 0x02);
+  }
+  return result;
+}
+
+function rsComputeRemainder(data, divisor) {
+  const result = new Uint8Array(divisor.length);
+  for (const byte of data) {
+    const factor = byte ^ result[0];
+    result.copyWithin(0, 1);
+    result[result.length - 1] = 0;
+    for (let i = 0; i < divisor.length; i++) {
+      result[i] ^= rsMultiply(divisor[i], factor);
+    }
+  }
+  return result;
+}
+
+function addEccAndInterleave(dataBytes, version, ecl) {
+  const numBlocks = NUM_ERROR_CORRECTION_BLOCKS[ecl.tableIndex][version - 1];
+  const blockEccLen = ECC_CODEWORDS_PER_BLOCK[ecl.tableIndex][version - 1];
+  const rawCodewords = Math.floor(numRawDataModules(version) / 8);
+  const numShortBlocks = numBlocks - (rawCodewords % numBlocks);
+  const shortBlockLen = Math.floor(rawCodewords / numBlocks);
+
+  const rsDivisor = rsComputeDivisor(blockEccLen);
+  const blocks = [];
+
+  let k = 0;
+  for (let i = 0; i < numBlocks; i++) {
+    const datLen = shortBlockLen - blockEccLen + (i < numShortBlocks ? 0 : 1);
+    const dat = dataBytes.slice(k, k + datLen);
+    k += datLen;
+    const ecc = rsComputeRemainder(dat, rsDivisor);
+    const block = [];
+    for (const b of dat) block.push(b);
+    if (i < numShortBlocks) block.push(0);
+    for (const b of ecc) block.push(b);
+    blocks.push(block);
+  }
+
+  const result = [];
+  for (let i = 0; i < blocks[0].length; i++) {
+    for (let j = 0; j < blocks.length; j++) {
+      if (i !== shortBlockLen - blockEccLen || j >= numShortBlocks) {
+        result.push(blocks[j][i]);
+      }
+    }
+  }
+  return result;
+}
+
+function alignmentPatternPositions(version, size) {
+  if (version === 1) return [];
+  const numAlign = Math.floor(version / 7) + 2;
+  const step =
+    version === 32
+      ? 26
+      : Math.floor((version * 4 + numAlign * 2 + 1) / (numAlign * 2 - 2)) * 2;
+  const result = [6];
+  let pos = size - 7;
+  while (result.length < numAlign) {
+    result.splice(1, 0, pos);
+    pos -= step;
+  }
+  return result;
+}
+
+function setFunctionModule(x, y, isDark, role, size, modules, isFunction, roles) {
+  const idx = y * size + x;
+  modules[idx] = isDark ? 1 : 0;
+  isFunction[idx] = 1;
+  roles[idx] = role;
+}
+
+function drawFinderPattern(cx, cy, size, modules, isFunction, roles) {
+  for (let dy = -4; dy <= 4; dy++) {
+    for (let dx = -4; dx <= 4; dx++) {
+      const x = cx + dx;
+      const y = cy + dy;
+      if (x < 0 || x >= size || y < 0 || y >= size) continue;
+      const dist = Math.max(Math.abs(dx), Math.abs(dy));
+      const isDark = dist !== 2 && dist !== 4;
+      const role = dist === 4 ? ModuleRole.SEPARATOR : ModuleRole.FINDER;
+      setFunctionModule(x, y, isDark, role, size, modules, isFunction, roles);
+    }
+  }
+}
+
+function drawAlignmentPattern(cx, cy, size, modules, isFunction, roles) {
+  for (let dy = -2; dy <= 2; dy++) {
+    for (let dx = -2; dx <= 2; dx++) {
+      const dist = Math.max(Math.abs(dx), Math.abs(dy));
+      setFunctionModule(cx + dx, cy + dy, dist !== 1, ModuleRole.ALIGNMENT, size, modules, isFunction, roles);
+    }
+  }
+}
+
+function drawFormatBits(ecl, mask, size, modules, isFunction, roles) {
+  const data = (ecl.formatBits << 3) | mask;
+  let rem = data;
+  for (let i = 0; i < 10; i++) {
+    rem = (rem << 1) ^ ((rem >>> 9) * 0x537);
+  }
+  const bits = ((data << 10) | rem) ^ 0x5412;
+
+  for (let i = 0; i <= 5; i++) {
+    setFunctionModule(8, i, ((bits >>> i) & 1) !== 0, ModuleRole.FORMAT, size, modules, isFunction, roles);
+  }
+  setFunctionModule(8, 7, ((bits >>> 6) & 1) !== 0, ModuleRole.FORMAT, size, modules, isFunction, roles);
+  setFunctionModule(8, 8, ((bits >>> 7) & 1) !== 0, ModuleRole.FORMAT, size, modules, isFunction, roles);
+  setFunctionModule(7, 8, ((bits >>> 8) & 1) !== 0, ModuleRole.FORMAT, size, modules, isFunction, roles);
+  for (let i = 9; i < 15; i++) {
+    setFunctionModule(14 - i, 8, ((bits >>> i) & 1) !== 0, ModuleRole.FORMAT, size, modules, isFunction, roles);
+  }
+
+  for (let i = 0; i < 8; i++) {
+    setFunctionModule(size - 1 - i, 8, ((bits >>> i) & 1) !== 0, ModuleRole.FORMAT, size, modules, isFunction, roles);
+  }
+  for (let i = 8; i < 15; i++) {
+    setFunctionModule(8, size - 15 + i, ((bits >>> i) & 1) !== 0, ModuleRole.FORMAT, size, modules, isFunction, roles);
+  }
+  setFunctionModule(8, size - 8, true, ModuleRole.FORMAT, size, modules, isFunction, roles);
+}
+
+function drawVersionBits(version, size, modules, isFunction, roles) {
+  let rem = version;
+  for (let i = 0; i < 12; i++) {
+    rem = (rem << 1) ^ ((rem >>> 11) * 0x1f25);
+  }
+  const bits = (version << 12) | rem;
+  for (let i = 0; i < 18; i++) {
+    const isDark = ((bits >>> i) & 1) !== 0;
+    const a = size - 11 + (i % 3);
+    const b = Math.floor(i / 3);
+    setFunctionModule(a, b, isDark, ModuleRole.VERSION, size, modules, isFunction, roles);
+    setFunctionModule(b, a, isDark, ModuleRole.VERSION, size, modules, isFunction, roles);
+  }
+}
+
+function drawFunctionPatterns(version, size, ecl, modules, isFunction, roles) {
+  for (let i = 0; i < size; i++) {
+    setFunctionModule(6, i, i % 2 === 0, ModuleRole.TIMING, size, modules, isFunction, roles);
+    setFunctionModule(i, 6, i % 2 === 0, ModuleRole.TIMING, size, modules, isFunction, roles);
+  }
+
+  drawFinderPattern(3, 3, size, modules, isFunction, roles);
+  drawFinderPattern(size - 4, 3, size, modules, isFunction, roles);
+  drawFinderPattern(3, size - 4, size, modules, isFunction, roles);
+
+  const alignPos = alignmentPatternPositions(version, size);
+  const numAlign = alignPos.length;
+  for (let i = 0; i < numAlign; i++) {
+    for (let j = 0; j < numAlign; j++) {
+      if ((i === 0 && j === 0) || (i === 0 && j === numAlign - 1) || (i === numAlign - 1 && j === 0)) {
+        continue;
+      }
+      drawAlignmentPattern(alignPos[i], alignPos[j], size, modules, isFunction, roles);
+    }
+  }
+
+  drawFormatBits(ecl, 0, size, modules, isFunction, roles);
+  if (version >= 7) {
+    drawVersionBits(version, size, modules, isFunction, roles);
+  }
+}
+
+function drawCodewords(data, size, isFunction, modules) {
+  let bitIndex = 0;
+  for (let right = size - 1; right >= 1; right -= 2) {
+    if (right === 6) right = 5;
+    for (let vert = 0; vert < size; vert++) {
+      for (let j = 0; j < 2; j++) {
+        const x = right - j;
+        const upward = ((right + 1) & 2) === 0;
+        const y = upward ? size - 1 - vert : vert;
+        const idx = y * size + x;
+        if (!isFunction[idx] && bitIndex < data.length * 8) {
+          const byteVal = data[bitIndex >>> 3];
+          const shift = 7 - (bitIndex & 7);
+          modules[idx] = (byteVal >>> shift) & 1;
+          bitIndex++;
+        }
+      }
+    }
+  }
+}
+
+function applyMask(mask, size, isFunction, modules) {
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const idx = y * size + x;
+      if (isFunction[idx]) continue;
+      let invert = false;
+      switch (mask) {
+        case 0: invert = (x + y) % 2 === 0; break;
+        case 1: invert = y % 2 === 0; break;
+        case 2: invert = x % 3 === 0; break;
+        case 3: invert = (x + y) % 3 === 0; break;
+        case 4: invert = (Math.floor(x / 3) + Math.floor(y / 2)) % 2 === 0; break;
+        case 5: invert = ((x * y) % 2) + ((x * y) % 3) === 0; break;
+        case 6: invert = (((x * y) % 2) + ((x * y) % 3)) % 2 === 0; break;
+        case 7: invert = (((x + y) % 2) + ((x * y) % 3)) % 2 === 0; break;
+      }
+      if (invert) modules[idx] ^= 1;
+    }
+  }
+}
+
+function finderPenaltyCountPatterns(h) {
+  const n = h[1];
+  if (n <= 0) return 0;
+  const core = h[2] === n && h[3] === n * 3 && h[4] === n && h[5] === n;
+  return (core && h[0] >= n * 4 && h[6] >= n ? 1 : 0) + (core && h[6] >= n * 4 && h[0] >= n ? 1 : 0);
+}
+
+function finderPenaltyAddHistory(currentRunLength, size, history) {
+  let len = currentRunLength;
+  if (history[0] === 0) len += size;
+  history.pop();
+  history.unshift(len);
+}
+
+function finderPenaltyTerminateAndCount(currentRunColor, currentRunLength, size, history) {
+  let len = currentRunLength;
+  if (currentRunColor) {
+    finderPenaltyAddHistory(len, size, history);
+    len = 0;
+  }
+  len += size;
+  finderPenaltyAddHistory(len, size, history);
+  return finderPenaltyCountPatterns(history);
+}
+
+function penaltyScore(modules, size) {
+  let result = 0;
+
+  for (let y = 0; y < size; y++) {
+    let runColor = 0;
+    let runX = 0;
+    const history = [0, 0, 0, 0, 0, 0, 0];
+    for (let x = 0; x < size; x++) {
+      const color = modules[y * size + x];
+      if (color === runColor) {
+        runX++;
+        if (runX === 5) result += 3;
+        else if (runX > 5) result += 1;
+      } else {
+        finderPenaltyAddHistory(runX, size, history);
+        if (!runColor) result += finderPenaltyCountPatterns(history) * 40;
+        runColor = color;
+        runX = 1;
+      }
+    }
+    result += finderPenaltyTerminateAndCount(runColor, runX, size, history) * 40;
+  }
+
+  for (let x = 0; x < size; x++) {
+    let runColor = 0;
+    let runY = 0;
+    const history = [0, 0, 0, 0, 0, 0, 0];
+    for (let y = 0; y < size; y++) {
+      const color = modules[y * size + x];
+      if (color === runColor) {
+        runY++;
+        if (runY === 5) result += 3;
+        else if (runY > 5) result += 1;
+      } else {
+        finderPenaltyAddHistory(runY, size, history);
+        if (!runColor) result += finderPenaltyCountPatterns(history) * 40;
+        runColor = color;
+        runY = 1;
+      }
+    }
+    result += finderPenaltyTerminateAndCount(runColor, runY, size, history) * 40;
+  }
+
+  for (let y = 0; y < size - 1; y++) {
+    for (let x = 0; x < size - 1; x++) {
+      const color = modules[y * size + x];
+      if (
+        color === modules[y * size + x + 1] &&
+        color === modules[(y + 1) * size + x] &&
+        color === modules[(y + 1) * size + x + 1]
+      ) {
+        result += 3;
+      }
+    }
+  }
+
+  let darkCount = 0;
+  for (let i = 0; i < modules.length; i++) darkCount += modules[i];
+  const total = size * size;
+  const k = Math.floor((Math.abs(darkCount * 20 - total * 10) + total - 1) / total) - 1;
+  result += Math.max(k, 0) * 10;
+
+  return result;
+}
+
+export function centerCutoutRange(size, badgeFraction) {
+  if (!badgeFraction || badgeFraction <= 0) return null;
+  const span = Math.max(3, Math.ceil(size * badgeFraction));
+  const oddSpan = span % 2 === 0 ? span + 1 : span;
+  const half = Math.floor(oddSpan / 2);
+  const center = Math.floor(size / 2);
+  const minCoord = center - half;
+  const maxCoord = center + half;
+  const safeMin = 9;
+  const safeMax = size - 9;
+  if (minCoord < safeMin || maxCoord > safeMax || minCoord > maxCoord) return null;
+  return { min: minCoord, max: maxCoord };
+}
+
+export function encodeQR(text, errorCorrectionKey = 'M', { boostEcl = false, minVersion = 1 } = {}) {
+  if (!text || text.length === 0) {
+    throw new Error('Enter some content to generate a QR code.');
+  }
+
+  const baseEcl = ErrorCorrectionLevel[errorCorrectionKey] || ErrorCorrectionLevel.M;
+  const mode = selectMode(text);
+  const segment = encodeSegment(text, mode);
+
+  const clampedMin = Math.min(Math.max(minVersion, 1), 40);
+  let version = null;
+  for (let v = clampedMin; v <= 40; v++) {
+    const capBits = dataCodewordsCount(v, baseEcl.id) * 8;
+    const reqBits = 4 + charCountBitWidth(mode, v) + segment.bits.length;
+    if (reqBits <= capBits) {
+      version = v;
+      break;
+    }
+  }
+  if (version === null) {
+    throw new Error('This content exceeds the maximum QR code capacity for the selected error correction level.');
+  }
+
+  let effectiveEcl = baseEcl;
+  if (boostEcl) {
+    for (const candidateKey of ['M', 'Q', 'H']) {
+      const candidate = ErrorCorrectionLevel[candidateKey];
+      if (candidate.tableIndex > effectiveEcl.tableIndex) {
+        const capBits = dataCodewordsCount(version, candidate.id) * 8;
+        const reqBits = 4 + charCountBitWidth(mode, version) + segment.bits.length;
+        if (reqBits <= capBits) {
+          effectiveEcl = candidate;
+        }
+      }
+    }
+  }
+
+  const dataCapacityBytes = dataCodewordsCount(version, effectiveEcl.id);
+  const dataCapacityBits = dataCapacityBytes * 8;
+  const bits = [];
+  appendBits(bits, MODE_INFO[mode].indicator, 4);
+  appendBits(bits, segment.charCount, charCountBitWidth(mode, version));
+  for (const b of segment.bits) bits.push(b);
+
+  const termBits = Math.min(4, dataCapacityBits - bits.length);
+  appendBits(bits, 0, termBits);
+  const padZeroBits = (8 - (bits.length % 8)) % 8;
+  appendBits(bits, 0, padZeroBits);
+
+  let padByte = 0xec;
+  while (bits.length < dataCapacityBits) {
+    appendBits(bits, padByte, 8);
+    padByte = padByte === 0xec ? 0x11 : 0xec;
+  }
+
+  const dataBytes = new Uint8Array(dataCapacityBytes);
+  for (let i = 0; i < bits.length; i++) {
+    if (bits[i]) {
+      dataBytes[i >>> 3] |= 1 << (7 - (i & 7));
+    }
+  }
+
+  const allCodewords = addEccAndInterleave(dataBytes, version, effectiveEcl);
+  const size = version * 4 + 17;
+  const baseModules = new Uint8Array(size * size);
+  const isFunction = new Uint8Array(size * size);
+  const roles = new Uint8Array(size * size);
+
+  drawFunctionPatterns(version, size, effectiveEcl, baseModules, isFunction, roles);
+  drawCodewords(allCodewords, size, isFunction, baseModules);
+
+  let bestMask = 0;
+  let bestPenalty = Infinity;
+  let bestModules = baseModules;
+
+  for (let mask = 0; mask < 8; mask++) {
+    const candidate = baseModules.slice();
+    applyMask(mask, size, isFunction, candidate);
+    drawFormatBits(effectiveEcl, mask, size, candidate, isFunction, roles);
+    const penalty = penaltyScore(candidate, size);
+    if (penalty < bestPenalty) {
+      bestPenalty = penalty;
+      bestMask = mask;
+      bestModules = candidate;
+    }
+  }
+
+  return {
+    version,
+    size,
+    errorCorrection: effectiveEcl.id,
+    mask: bestMask,
+    mode,
+    modules: bestModules,
+    roles,
+    isDark(x, y) {
+      if (x < 0 || x >= size || y < 0 || y >= size) return false;
+      return bestModules[y * size + x] === 1;
+    },
+    role(x, y) {
+      if (x < 0 || x >= size || y < 0 || y >= size) return ModuleRole.SEPARATOR;
+      return roles[y * size + x];
+    },
+    finderOrigins: [
+      { x: 0, y: 0 },
+      { x: size - 7, y: 0 },
+      { x: 0, y: size - 7 },
+    ],
+  };
+}

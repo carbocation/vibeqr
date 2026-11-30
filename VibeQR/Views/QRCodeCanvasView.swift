@@ -1,16 +1,5 @@
 import CoreGraphics
-import ImageIO
 import SwiftUI
-
-/// Helper to decode raw image bytes (PNG/JPEG/HEIC/WebP/GIF) into a platform-neutral `CGImage`.
-enum BadgeImageDecoder {
-    static func decodeCGImage(from data: Data) -> CGImage? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil) else {
-            return nil
-        }
-        return CGImageSourceCreateImageAtIndex(source, 0, nil)
-    }
-}
 
 /// High-precision native SwiftUI view that renders a styled QR code matching `QRSVGRenderer` 1:1.
 struct QRCodeCanvasView: View {
@@ -28,9 +17,8 @@ struct QRCodeCanvasView: View {
             )
             let renderWidth = metrics.canvasWidth * scale
             let renderHeight = metrics.canvasHeight * scale
-            let badgeCGImage = style.badgeKind == .image
-                ? style.badgeImageData.flatMap(BadgeImageDecoder.decodeCGImage(from:))
-                : nil
+            let resolvedBadgeImage = resolveBadgeCGImage()
+            let bakedOverlay = QRBadgeProcessor.bakedOverlay(matrix: matrix, style: style)
 
             ZStack {
                 Canvas { context, size in
@@ -38,7 +26,8 @@ struct QRCodeCanvasView: View {
                         in: &context,
                         size: size,
                         metrics: metrics,
-                        badgeImage: badgeCGImage
+                        badgeImage: resolvedBadgeImage,
+                        bakedOverlay: bakedOverlay
                     )
                 }
                 .frame(width: renderWidth, height: renderHeight)
@@ -48,16 +37,37 @@ struct QRCodeCanvasView: View {
         .aspectRatio(aspect, contentMode: .fit)
     }
 
+    private func resolveBadgeCGImage() -> CGImage? {
+        guard style.badgeKind == .image, !style.isBakedIntoModules, let data = style.badgeImageData else {
+            return nil
+        }
+        if style.badgeRenderStyle == .twoTone {
+            return QRBadgeProcessor.twoToneImage(
+                from: data,
+                foreground: style.foregroundColor,
+                threshold: style.badgeThreshold,
+                invert: style.badgeInvert
+            ) ?? QRBadgeProcessor.decodeCGImage(from: data)
+        }
+        return QRBadgeProcessor.decodeCGImage(from: data)
+    }
+
     private func drawQRCode(
         in context: inout GraphicsContext,
         size: CGSize,
         metrics: QRSVGRenderer.LayoutMetrics,
-        badgeImage: CGImage?
+        badgeImage: CGImage?,
+        bakedOverlay: QRBakedModuleOverlay?
     ) {
         let scaleX = size.width / metrics.canvasWidth
         let scaleY = size.height / metrics.canvasHeight
         let unit = 10.0
-        let cutout = matrix.centerCutoutRange(badgeFraction: style.effectiveBadgeFraction)
+        let plateCutout: QRCutoutRect? = bakedOverlay == nil
+            ? matrix.centerCutout(
+                badgeFraction: style.effectiveBadgeFraction,
+                aspectRatio: style.effectiveBadgeAspectRatio
+            )
+            : nil
 
         context.scaleBy(x: scaleX, y: scaleY)
 
@@ -93,14 +103,13 @@ struct QRCodeCanvasView: View {
             }
         }
 
-        // Data & non-finder modules
+        // Data, functional (non-finder), and baked-in logo modules
         var modulesPath = Path()
         for y in 0..<matrix.size {
             for x in 0..<matrix.size {
-                guard matrix.isDark(x: x, y: y) else { continue }
-                let role = matrix.role(x: x, y: y)
-                if role == .finder || role == .separator { continue }
-                if let cutout, cutout.contains(x), cutout.contains(y) { continue }
+                guard isRenderedDark(x: x, y: y, plateCutout: plateCutout, bakedOverlay: bakedOverlay) else {
+                    continue
+                }
 
                 let px = metrics.qrOriginX + Double(x) * unit
                 let py = metrics.qrOriginY + Double(y) * unit
@@ -122,10 +131,10 @@ struct QRCodeCanvasView: View {
                     modulesPath.addEllipse(in: CGRect(x: cx - r, y: cy - r, width: r * 2, height: r * 2))
 
                 case .connected:
-                    let top = isConnectedNeighbor(x: x, y: y - 1, cutout: cutout)
-                    let right = isConnectedNeighbor(x: x + 1, y: y, cutout: cutout)
-                    let bottom = isConnectedNeighbor(x: x, y: y + 1, cutout: cutout)
-                    let left = isConnectedNeighbor(x: x - 1, y: y, cutout: cutout)
+                    let top = isRenderedDark(x: x, y: y - 1, plateCutout: plateCutout, bakedOverlay: bakedOverlay)
+                    let right = isRenderedDark(x: x + 1, y: y, plateCutout: plateCutout, bakedOverlay: bakedOverlay)
+                    let bottom = isRenderedDark(x: x, y: y + 1, plateCutout: plateCutout, bakedOverlay: bakedOverlay)
+                    let left = isRenderedDark(x: x - 1, y: y, plateCutout: plateCutout, bakedOverlay: bakedOverlay)
                     let r = unit * 0.44
                     addCustomRoundedRect(
                         to: &modulesPath,
@@ -160,7 +169,7 @@ struct QRCodeCanvasView: View {
         }
         context.fill(modulesPath, with: fgShading)
 
-        // Three 7x7 finder eyes rendered with even-odd fill rule so hollow rings stay clean on transparent backgrounds
+        // Three 7x7 finder eyes
         var eyePath = Path()
         for origin in matrix.finderOrigins {
             let ox = metrics.qrOriginX + Double(origin.x) * unit
@@ -169,31 +178,58 @@ struct QRCodeCanvasView: View {
         }
         context.fill(eyePath, with: eyeShading, style: FillStyle(eoFill: true))
 
-        // Center badge
-        if style.hasActiveBadge, let cutout {
-            let spanModules = Double(cutout.upperBound - cutout.lowerBound + 1)
-            let badgeSize = spanModules * unit
+        // Center plate badge (skipped in Baked Into Dots mode)
+        if style.hasActiveBadge, !style.isBakedIntoModules, let cutout = plateCutout {
+            let badgeW = Double(cutout.width) * unit
+            let badgeH = Double(cutout.height) * unit
             let badgeRect = CGRect(
-                x: metrics.qrOriginX + Double(cutout.lowerBound) * unit,
-                y: metrics.qrOriginY + Double(cutout.lowerBound) * unit,
-                width: badgeSize,
-                height: badgeSize
+                x: metrics.qrOriginX + Double(cutout.minX) * unit,
+                y: metrics.qrOriginY + Double(cutout.minY) * unit,
+                width: badgeW,
+                height: badgeH
             )
+            let minSide = min(badgeW, badgeH)
+            let isInvertedPlate = style.badgeInvert && (style.badgeKind == .shape)
+            let plateShading: GraphicsContext.Shading = isInvertedPlate
+                ? fgShading
+                : .color(style.backgroundColor.swiftUIColor)
 
             let platePath: Path
             if style.badgeShape == .circle {
-                platePath = Path(ellipseIn: badgeRect)
+                let circleRect = CGRect(
+                    x: badgeRect.midX - minSide / 2,
+                    y: badgeRect.midY - minSide / 2,
+                    width: minSide,
+                    height: minSide
+                )
+                platePath = Path(ellipseIn: circleRect)
             } else {
-                platePath = Path(roundedRect: badgeRect, cornerRadius: badgeSize * 0.22, style: .continuous)
+                platePath = Path(roundedRect: badgeRect, cornerRadius: minSide * 0.22, style: .continuous)
             }
-            context.fill(platePath, with: .color(style.backgroundColor.swiftUIColor))
+            context.fill(platePath, with: plateShading)
 
             switch style.badgeKind {
             case .none:
                 break
+            case .shape:
+                let inset = minSide * 0.14
+                let innerSide = min(badgeW - inset * 2, badgeH - inset * 2)
+                let shapeRect = CGRect(
+                    x: badgeRect.midX - innerSide / 2,
+                    y: badgeRect.midY - innerSide / 2,
+                    width: innerSide,
+                    height: innerSide
+                )
+                let shapePath = QRBadgeProcessor.builtInSwiftUIPath(for: style.badgeBuiltInShape, in: shapeRect)
+                let shapeShading: GraphicsContext.Shading = isInvertedPlate
+                    ? .color(style.backgroundColor.swiftUIColor)
+                    : fgShading
+                let eo = style.badgeBuiltInShape == .pulse || style.badgeBuiltInShape == .leaf
+                context.fill(shapePath, with: shapeShading, style: FillStyle(eoFill: eo))
+
             case .text:
                 let label = style.badgeText.trimmingCharacters(in: .whitespacesAndNewlines)
-                let fontSize = badgeSize * (label.count <= 2 ? 0.56 : 0.36)
+                let fontSize = minSide * (label.count <= 2 ? 0.56 : 0.36)
                 let text = Text(label)
                     .font(.system(size: fontSize, weight: .bold, design: .rounded))
                     .foregroundColor(style.foregroundColor.swiftUIColor)
@@ -201,21 +237,28 @@ struct QRCodeCanvasView: View {
 
             case .image:
                 if let badgeImage {
-                    let inset = badgeSize * 0.12
-                    let imgRect = badgeRect.insetBy(dx: inset, dy: inset)
+                    let inset = minSide * 0.11
+                    let imgBox = badgeRect.insetBy(dx: inset, dy: inset)
                     let clipPath: Path
                     if style.badgeShape == .circle {
-                        clipPath = Path(ellipseIn: imgRect)
+                        let d = min(imgBox.width, imgBox.height)
+                        clipPath = Path(ellipseIn: CGRect(
+                            x: imgBox.midX - d / 2,
+                            y: imgBox.midY - d / 2,
+                            width: d,
+                            height: d
+                        ))
                     } else {
-                        clipPath = Path(roundedRect: imgRect, cornerRadius: imgRect.width * 0.18, style: .continuous)
+                        clipPath = Path(roundedRect: imgBox, cornerRadius: min(imgBox.width, imgBox.height) * 0.14, style: .continuous)
                     }
 
                     context.drawLayer { layerCtx in
                         layerCtx.clip(to: clipPath)
                         let resolved = layerCtx.resolve(Image(decorative: badgeImage, scale: 1))
                         let imgSize = CGSize(width: badgeImage.width, height: badgeImage.height)
-                        let aspectFill = aspectFillRect(for: imgSize, in: imgRect)
-                        layerCtx.draw(resolved, in: aspectFill)
+                        // Aspect-fit preserves the logo's exact proportions without cropping!
+                        let fitted = aspectFitRect(for: imgSize, in: imgBox)
+                        layerCtx.draw(resolved, in: fitted)
                     }
                 }
             }
@@ -277,12 +320,20 @@ struct QRCodeCanvasView: View {
         }
     }
 
-    private func isConnectedNeighbor(x: Int, y: Int, cutout: ClosedRange<Int>?) -> Bool {
-        guard matrix.isDark(x: x, y: y) else { return false }
+    private func isRenderedDark(
+        x: Int,
+        y: Int,
+        plateCutout: QRCutoutRect?,
+        bakedOverlay: QRBakedModuleOverlay?
+    ) -> Bool {
+        guard x >= 0, x < matrix.size, y >= 0, y < matrix.size else { return false }
         let role = matrix.role(x: x, y: y)
         if role == .finder || role == .separator { return false }
-        if let cutout, cutout.contains(x), cutout.contains(y) { return false }
-        return true
+        if let bakedOverlay {
+            return bakedOverlay.effectiveDark(matrix: matrix, x: x, y: y)
+        }
+        if let plateCutout, plateCutout.contains(x: x, y: y) { return false }
+        return matrix.isDark(x: x, y: y)
     }
 
     private func addFinderEye(to path: inout Path, x: Double, y: Double, unit: Double, style: QREyeStyle) {
@@ -371,9 +422,9 @@ struct QRCodeCanvasView: View {
         path.closeSubpath()
     }
 
-    private func aspectFillRect(for imageSize: CGSize, in target: CGRect) -> CGRect {
+    private func aspectFitRect(for imageSize: CGSize, in target: CGRect) -> CGRect {
         guard imageSize.width > 0, imageSize.height > 0 else { return target }
-        let scale = max(target.width / imageSize.width, target.height / imageSize.height)
+        let scale = min(target.width / imageSize.width, target.height / imageSize.height)
         let width = imageSize.width * scale
         let height = imageSize.height * scale
         return CGRect(

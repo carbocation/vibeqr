@@ -334,6 +334,47 @@ struct InspectorPanelView: View {
                 .pickerStyle(.segmented)
             }
 
+            if style.badgeKind == .shape {
+                VStack(alignment: .leading, spacing: 12) {
+                    sectionTitle("Built-In Shape")
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 74), spacing: 8)], spacing: 8) {
+                        ForEach(QRBuiltInShape.allCases) { shape in
+                            let isSelected = style.badgeBuiltInShape == shape
+                            Button {
+                                style.badgeBuiltInShape = shape
+                            } label: {
+                                VStack(spacing: 4) {
+                                    Image(systemName: shape.systemImage)
+                                        .font(.title3)
+                                    Text(shape.title)
+                                        .font(.caption2.weight(.medium))
+                                        .lineLimit(1)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 8)
+                                .background(
+                                    isSelected ? Color.accentColor.opacity(0.16) : Color.secondary.opacity(0.08),
+                                    in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                )
+                                .overlay {
+                                    RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                        .strokeBorder(isSelected ? Color.accentColor : Color.clear, lineWidth: 1.5)
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+
+                    Picker("Rendering", selection: shapeRenderStyleBinding) {
+                        Text(QRBadgeRenderStyle.twoTone.title).tag(QRBadgeRenderStyle.twoTone)
+                        Text(QRBadgeRenderStyle.bakedIn.title).tag(QRBadgeRenderStyle.bakedIn)
+                    }
+                    .pickerStyle(.segmented)
+
+                    Toggle("Invert light / dark", isOn: $style.badgeInvert)
+                }
+            }
+
             if style.badgeKind == .text {
                 VStack(alignment: .leading, spacing: 12) {
                     labeledField("Emoji or Short Monogram", text: $style.badgeText, placeholder: "✨ or QR")
@@ -382,7 +423,7 @@ struct InspectorPanelView: View {
                     }
                     .buttonStyle(.bordered)
 
-                    Text("Tip: drag any image onto the QR preview to set it as the center logo.")
+                    Text("Tip: drag any image onto the QR preview to set it as the center logo. Aspect ratio is preserved automatically.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     #endif
@@ -397,8 +438,34 @@ struct InspectorPanelView: View {
                             Button("Clear", role: .destructive) {
                                 style.badgeImageData = nil
                                 style.badgeImageName = nil
+                                style.badgeImageAspectRatio = 1.0
                             }
                             .controlSize(.small)
+                        }
+                    }
+
+                    if style.badgeImageData != nil {
+                        Picker("Logo Style", selection: $style.badgeRenderStyle) {
+                            ForEach(QRBadgeRenderStyle.allCases) { render in
+                                Text(render.title).tag(render)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+
+                        if style.badgeRenderStyle != .original {
+                            VStack(alignment: .leading, spacing: 6) {
+                                HStack {
+                                    Text("Ink Threshold")
+                                        .font(.callout)
+                                    Spacer()
+                                    Text("\(Int(round(style.badgeThreshold * 100)))%")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                                Slider(value: $style.badgeThreshold, in: 0.15...0.85)
+                            }
+
+                            Toggle("Invert light / dark", isOn: $style.badgeInvert)
                         }
                     }
                 }
@@ -410,12 +477,14 @@ struct InspectorPanelView: View {
                 VStack(alignment: .leading, spacing: 12) {
                     sectionTitle("Badge Geometry")
 
-                    Picker("Shape", selection: $style.badgeShape) {
-                        ForEach(QRBadgeShape.allCases) { shape in
-                            Text(shape.title).tag(shape)
+                    if !style.isBakedIntoModules {
+                        Picker("Plate Shape", selection: $style.badgeShape) {
+                            ForEach(QRBadgeShape.allCases) { shape in
+                                Text(shape.title).tag(shape)
+                            }
                         }
+                        .pickerStyle(.segmented)
                     }
-                    .pickerStyle(.segmented)
 
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
@@ -426,15 +495,26 @@ struct InspectorPanelView: View {
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
-                        Slider(value: $style.badgeScale, in: 0.14...0.26)
+                        Slider(value: $style.badgeScale, in: 0.14...(style.isBakedIntoModules ? 0.30 : 0.26))
                     }
 
-                    Text("VibeQR automatically clears underlying modules in a safe center cutout and upgrades error correction to High (30%).")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    Text(
+                        style.isBakedIntoModules
+                            ? "Bakes your two-tone logo directly into the QR module grid with a 1-module halo and High (30%) error correction."
+                            : "Preserves your logo's aspect ratio within the same error-correction area budget and upgrades error correction to High (30%)."
+                    )
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 }
             }
         }
+    }
+
+    private var shapeRenderStyleBinding: Binding<QRBadgeRenderStyle> {
+        Binding(
+            get: { style.badgeRenderStyle == .bakedIn ? .bakedIn : .twoTone },
+            set: { style.badgeRenderStyle = $0 }
+        )
     }
 
     // MARK: - Helpers

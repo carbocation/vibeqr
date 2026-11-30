@@ -309,9 +309,26 @@
               <h2 class="section-label">Center Badge</h2>
               <div class="segmented" id="badge-kind-group">
                 <button type="button" class="seg-btn active" data-badge-kind="none">None</button>
-                <button type="button" class="seg-btn" data-badge-kind="text">Emoji / Text</button>
-                <button type="button" class="seg-btn" data-badge-kind="image">Logo Image</button>
+                <button type="button" class="seg-btn" data-badge-kind="shape">Shape</button>
+                <button type="button" class="seg-btn" data-badge-kind="text">Emoji</button>
+                <button type="button" class="seg-btn" data-badge-kind="image">Logo</button>
               </div>
+            </div>
+
+            <div class="group hidden" id="badge-shape-controls">
+              <h2 class="section-label">Built-In Shape</h2>
+              <div class="shape-grid" id="shape-grid"></div>
+              <div class="field">
+                <span class="field-label">Rendering</span>
+                <div class="segmented" id="shape-render-group">
+                  <button type="button" class="seg-btn active" data-shape-render="twoTone">Two-Tone</button>
+                  <button type="button" class="seg-btn" data-shape-render="bakedIn">Baked Dots</button>
+                </div>
+              </div>
+              <label class="check-label" for="shape-invert">
+                <input type="checkbox" id="shape-invert" class="visually-hidden">
+                <span>Invert light / dark</span>
+              </label>
             </div>
 
             <div class="group hidden" id="badge-text-controls">
@@ -325,28 +342,56 @@
             <div class="group hidden" id="badge-image-controls">
               <label class="btn btn-primary file-trigger" for="badge-file">Choose Logo Image…</label>
               <input type="file" id="badge-file" accept="image/*" class="sr-only">
-              <p class="hint">You can also drag or paste (⌘V / Ctrl+V) any image onto the preview stage.</p>
+              <p class="hint">Drag or paste (⌘V / Ctrl+V) any image onto the preview stage. Aspect ratio is preserved automatically.</p>
               <div class="logo-meta hidden" id="logo-meta">
                 <span id="logo-name"></span>
                 <button type="button" class="btn btn-small" id="clear-logo-btn">Clear</button>
+              </div>
+
+              <div class="group hidden" id="logo-style-controls">
+                <div class="field">
+                  <span class="field-label">Logo Style</span>
+                  <div class="segmented" id="logo-render-group">
+                    <button type="button" class="seg-btn" data-logo-render="original">Original</button>
+                    <button type="button" class="seg-btn active" data-logo-render="twoTone">Two-Tone</button>
+                    <button type="button" class="seg-btn" data-logo-render="bakedIn">Baked Dots</button>
+                  </div>
+                </div>
+
+                <div class="group" id="logo-threshold-controls">
+                  <div class="field">
+                    <div class="range-header">
+                      <label class="field-label" for="badge-threshold">Ink Threshold</label>
+                      <span class="range-val" id="badge-threshold-val">50%</span>
+                    </div>
+                    <input type="range" id="badge-threshold" min="15" max="85" step="1" value="50">
+                  </div>
+                  <label class="check-label" for="logo-invert">
+                    <input type="checkbox" id="logo-invert" class="visually-hidden">
+                    <span>Invert light / dark</span>
+                  </label>
+                </div>
               </div>
             </div>
 
             <div class="group hidden" id="badge-geometry-controls">
               <hr class="divider">
               <h2 class="section-label">Badge Geometry</h2>
-              <div class="segmented" id="badge-shape-group">
-                <button type="button" class="seg-btn active" data-badge-shape="roundedSquare">Rounded</button>
-                <button type="button" class="seg-btn" data-badge-shape="circle">Circle</button>
+              <div class="field" id="plate-shape-row">
+                <span class="field-label">Plate Shape</span>
+                <div class="segmented" id="badge-shape-group">
+                  <button type="button" class="seg-btn active" data-badge-shape="roundedSquare">Auto / Rounded</button>
+                  <button type="button" class="seg-btn" data-badge-shape="circle">Circle</button>
+                </div>
               </div>
               <div class="field">
                 <div class="range-header">
                   <label class="field-label" for="badge-scale">Size</label>
-                  <span class="range-val" id="badge-scale-val">20%</span>
+                  <span class="range-val" id="badge-scale-val">21%</span>
                 </div>
-                <input type="range" id="badge-scale" min="14" max="26" step="1" value="20">
+                <input type="range" id="badge-scale" min="14" max="26" step="1" value="21">
               </div>
-              <p class="hint">VibeQR automatically clears underlying modules in a safe center cutout and upgrades error correction to High (30%).</p>
+              <p class="hint" id="badge-geometry-hint">Preserves your logo's aspect ratio within the same error-correction area budget and upgrades error correction to High (30%).</p>
             </div>
           </section>
         </div>

@@ -13,6 +13,7 @@
 		B10000000000000000000004 /* QRPayload.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000004 /* QRPayload.swift */; };
 		B10000000000000000000005 /* QRStyle.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000005 /* QRStyle.swift */; };
 		B10000000000000000000006 /* QRSVGRenderer.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000006 /* QRSVGRenderer.swift */; };
+		B10000000000000000000010 /* QRBadgeProcessor.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000010 /* QRBadgeProcessor.swift */; };
 		B10000000000000000000007 /* QRCodeCanvasView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000007 /* QRCodeCanvasView.swift */; };
 		B10000000000000000000008 /* PreviewStageView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000008 /* PreviewStageView.swift */; };
 		B10000000000000000000009 /* InspectorPanelView.swift in Sources */ = {isa = PBXBuildFile; fileRef = B20000000000000000000009 /* InspectorPanelView.swift */; };
@@ -41,6 +42,7 @@
 		B20000000000000000000004 /* QRPayload.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QRPayload.swift; sourceTree = "<group>"; };
 		B20000000000000000000005 /* QRStyle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QRStyle.swift; sourceTree = "<group>"; };
 		B20000000000000000000006 /* QRSVGRenderer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QRSVGRenderer.swift; sourceTree = "<group>"; };
+		B20000000000000000000010 /* QRBadgeProcessor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QRBadgeProcessor.swift; sourceTree = "<group>"; };
 		B20000000000000000000007 /* QRCodeCanvasView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QRCodeCanvasView.swift; sourceTree = "<group>"; };
 		B20000000000000000000008 /* PreviewStageView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PreviewStageView.swift; sourceTree = "<group>"; };
 		B20000000000000000000009 /* InspectorPanelView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InspectorPanelView.swift; sourceTree = "<group>"; };
@@ -119,6 +121,7 @@
 				B20000000000000000000004 /* QRPayload.swift */,
 				B20000000000000000000005 /* QRStyle.swift */,
 				B20000000000000000000006 /* QRSVGRenderer.swift */,
+				B20000000000000000000010 /* QRBadgeProcessor.swift */,
 			);
 			path = Engine;
 			sourceTree = "<group>";
@@ -266,6 +269,7 @@
 				B10000000000000000000004 /* QRPayload.swift in Sources */,
 				B10000000000000000000005 /* QRStyle.swift in Sources */,
 				B10000000000000000000006 /* QRSVGRenderer.swift in Sources */,
+				B10000000000000000000010 /* QRBadgeProcessor.swift in Sources */,
 				B10000000000000000000007 /* QRCodeCanvasView.swift in Sources */,
 				B10000000000000000000008 /* PreviewStageView.swift in Sources */,
 				B10000000000000000000009 /* InspectorPanelView.swift in Sources */,

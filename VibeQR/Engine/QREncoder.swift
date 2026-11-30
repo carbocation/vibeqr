@@ -96,6 +96,21 @@ enum QREncoderError: LocalizedError, Equatable {
     }
 }
 
+/// Integer module rectangle cleared or replaced for a centered badge/logo.
+struct QRCutoutRect: Equatable, Sendable {
+    let minX: Int
+    let maxX: Int
+    let minY: Int
+    let maxY: Int
+
+    var width: Int { maxX - minX + 1 }
+    var height: Int { maxY - minY + 1 }
+
+    func contains(x: Int, y: Int) -> Bool {
+        x >= minX && x <= maxX && y >= minY && y <= maxY
+    }
+}
+
 /// Immutable QR code matrix produced by `QREncoder`.
 struct QRMatrix: Equatable, Sendable {
     let version: Int
@@ -121,24 +136,80 @@ struct QRMatrix: Equatable, Sendable {
         [(0, 0), (size - 7, 0), (0, size - 7)]
     }
 
-    /// Computes the integer module rectangle cleared for a centered badge of relative size `badgeFraction`.
-    /// Only returns a cutout if it strictly avoids the three finder/format regions.
-    func centerCutoutRange(badgeFraction: Double) -> ClosedRange<Int>? {
+    /// Computes an area-budgeted, centered integer module rectangle that respects `aspectRatio`
+    /// (`width / height`) while preserving the same error-correction budget as a square cutout
+    /// of side `badgeFraction * size`. Strictly clears all finder, separator, format, and timing strips.
+    func centerCutout(badgeFraction: Double, aspectRatio: Double = 1.0) -> QRCutoutRect? {
         guard badgeFraction > 0 else { return nil }
-        let span = max(3, Int(ceil(Double(size) * badgeFraction)))
-        // Make cutout symmetric around center by matching parity with `size` (always odd).
-        let oddSpan = span.isMultiple(of: 2) ? span + 1 : span
-        let half = oddSpan / 2
+        let clampedAspect = min(max(aspectRatio.isFinite ? aspectRatio : 1.0, 0.35), 3.2)
+        let areaBudget = pow(Double(size) * badgeFraction, 2.0)
+
+        var targetW = sqrt(areaBudget * clampedAspect)
+        var targetH = sqrt(areaBudget / clampedAspect)
+
+        // Allow wider horizontal reach when vertically clear of the top/bottom finder bands (0...8 and size-8...size-1).
         let center = size / 2
-        let minCoord = center - half
-        let maxCoord = center + half
-        // Keep clear of 7x7 finder + 1-module separator + 1-module format strip (indices 0...8 and size-8...size-1).
-        let safeMin = 9
-        let safeMax = size - 9
-        guard minCoord >= safeMin, maxCoord <= safeMax, minCoord <= maxCoord else {
+        let strictMaxSpan = max(0, size - 18) // indices 9...(size-9)
+        let relaxedMaxSpan = max(0, size - 14) // indices 7...(size-8), still clear of timing strip at index 6
+
+        let maxW: Int
+        let maxH: Int
+        if clampedAspect > 1.05 {
+            maxH = strictMaxSpan
+            maxW = relaxedMaxSpan
+        } else if clampedAspect < 0.95 {
+            maxW = strictMaxSpan
+            maxH = relaxedMaxSpan
+        } else {
+            maxW = strictMaxSpan
+            maxH = strictMaxSpan
+        }
+
+        // If one axis hits its safe limit, shrink proportionally so we preserve the logo's aspect ratio.
+        if maxW > 0, targetW > Double(maxW) {
+            let s = Double(maxW) / targetW
+            targetW *= s
+            targetH *= s
+        }
+        if maxH > 0, targetH > Double(maxH) {
+            let s = Double(maxH) / targetH
+            targetW *= s
+            targetH *= s
+        }
+
+        func toOddSpan(_ value: Double, limit: Int) -> Int {
+            let rounded = max(3, Int(round(value)))
+            let odd = rounded.isMultiple(of: 2) ? rounded + 1 : rounded
+            let oddLimit = limit.isMultiple(of: 2) ? limit - 1 : limit
+            return min(odd, oddLimit)
+        }
+
+        let spanW = toOddSpan(targetW, limit: maxW)
+        let spanH = toOddSpan(targetH, limit: maxH)
+        guard spanW >= 3, spanH >= 3 else { return nil }
+
+        let halfW = spanW / 2
+        let halfH = spanH / 2
+        let minX = center - halfW
+        let maxX = center + halfW
+        let minY = center - halfH
+        let maxY = center + halfH
+
+        // Double-check finder/format/timing safety bounds.
+        guard minX >= 7, maxX <= size - 8, minY >= 7, maxY <= size - 8 else { return nil }
+        let clearsVerticalFinders = minY >= 9 && maxY <= size - 9
+        let clearsHorizontalFinders = minX >= 9 && maxX <= size - 9
+        guard clearsVerticalFinders || clearsHorizontalFinders else { return nil }
+
+        return QRCutoutRect(minX: minX, maxX: maxX, minY: minY, maxY: maxY)
+    }
+
+    /// Backwards-compatible square cutout range helper.
+    func centerCutoutRange(badgeFraction: Double) -> ClosedRange<Int>? {
+        guard let rect = centerCutout(badgeFraction: badgeFraction, aspectRatio: 1.0) else {
             return nil
         }
-        return minCoord...maxCoord
+        return rect.minX...rect.maxX
     }
 }
 

@@ -244,7 +244,8 @@ struct ContentView: View {
         do {
             let encoded = try QREncoder.encode(
                 text: payload,
-                errorCorrection: style.effectiveErrorCorrection
+                errorCorrection: style.effectiveErrorCorrection,
+                minVersion: style.effectiveMinVersion
             )
             matrix = encoded
             encodeError = nil
@@ -326,13 +327,14 @@ struct ContentView: View {
     }
 
     private func applyLogoImage(data: Data, name: String) {
-        guard BadgeImageDecoder.decodeCGImage(from: data) != nil else {
+        guard let decoded = QRBadgeProcessor.decodeCGImage(from: data) else {
             present(SystemIOError.unreadableImage)
             return
         }
         style.badgeKind = .image
         style.badgeImageData = data
         style.badgeImageName = name
+        style.badgeImageAspectRatio = Double(decoded.width) / Double(max(decoded.height, 1))
         selectedTab = .badge
         presentConfirmation("Center logo updated")
     }

@@ -126,19 +126,64 @@ final class VibeQRTests: XCTestCase {
         )
         XCTAssertEqual(badgeState, .verified, "Framed QR with center emoji badge failed Vision decode")
 
-        // Center image logo badge
-        var logoStyle = QRStyleConfiguration()
-        logoStyle.badgeKind = .image
-        logoStyle.badgeImageData = try makeSampleLogoPNG()
-        logoStyle.badgeShape = .circle
-        logoStyle.badgeScale = 0.20
-        let logoMatrix = try QREncoder.encode(text: payload, errorCorrection: logoStyle.effectiveErrorCorrection)
-        let logoState = await QRScanVerifier.verify(
-            matrix: logoMatrix,
-            style: logoStyle,
-            expectedPayload: payload
-        )
-        XCTAssertEqual(logoState, .verified, "QR with center image logo failed Vision decode")
+        // Center image logo badge (wide 3:1 wordmark preserving aspect ratio)
+        let wideLogo = try makeSampleLogoPNG(width: 240, height: 80)
+        for renderStyle in QRBadgeRenderStyle.allCases {
+            var logoStyle = QRStyleConfiguration()
+            logoStyle.badgeKind = .image
+            logoStyle.badgeImageData = wideLogo
+            logoStyle.badgeImageAspectRatio = QRBadgeProcessor.aspectRatio(of: wideLogo)
+            logoStyle.badgeRenderStyle = renderStyle
+            logoStyle.badgeShape = .roundedSquare
+            logoStyle.badgeScale = 0.22
+
+            XCTAssertEqual(logoStyle.badgeImageAspectRatio, 3.0, accuracy: 0.01)
+
+            let logoMatrix = try QREncoder.encode(
+                text: payload,
+                errorCorrection: logoStyle.effectiveErrorCorrection,
+                minVersion: logoStyle.effectiveMinVersion
+            )
+            let cutout = try XCTUnwrap(
+                logoMatrix.centerCutout(
+                    badgeFraction: logoStyle.effectiveBadgeFraction,
+                    aspectRatio: logoStyle.effectiveBadgeAspectRatio
+                )
+            )
+            XCTAssertGreaterThan(cutout.width, cutout.height, "Wide 3:1 logo must produce a wider-than-tall cutout")
+
+            let logoState = await QRScanVerifier.verify(
+                matrix: logoMatrix,
+                style: logoStyle,
+                expectedPayload: payload
+            )
+            XCTAssertEqual(logoState, .verified, "Wide logo failed Vision decode in \(renderStyle.rawValue) mode")
+        }
+
+        // Built-in Heart & Heart ECG shapes in Two-Tone and Baked Into Dots modes
+        for shape in [QRBuiltInShape.heart, .pulse] {
+            for renderStyle in [QRBadgeRenderStyle.twoTone, .bakedIn] {
+                var shapeStyle = QRStyleConfiguration()
+                shapeStyle.badgeKind = .shape
+                shapeStyle.badgeBuiltInShape = shape
+                shapeStyle.badgeRenderStyle = renderStyle
+                shapeStyle.badgeScale = 0.23
+                let shapeMatrix = try QREncoder.encode(
+                    text: payload,
+                    errorCorrection: shapeStyle.effectiveErrorCorrection,
+                    minVersion: shapeStyle.effectiveMinVersion
+                )
+                let state = await QRScanVerifier.verify(
+                    matrix: shapeMatrix,
+                    style: shapeStyle,
+                    expectedPayload: payload
+                )
+                XCTAssertEqual(state, .verified, "Built-in shape \(shape.rawValue) failed Vision decode in \(renderStyle.rawValue) mode")
+
+                let svg = QRSVGRenderer.renderSVG(matrix: shapeMatrix, style: shapeStyle, pixelSize: 1024)
+                XCTAssertFalse(svg.contains("<image "), "Built-in shape SVG should stay 100% vector")
+            }
+        }
     }
 
     // MARK: - Payload Builders
@@ -227,20 +272,20 @@ final class VibeQRTests: XCTestCase {
         XCTAssertTrue(svg.contains("fill-rule=\"evenodd\""))
     }
 
-    private func makeSampleLogoPNG() throws -> Data {
+    private func makeSampleLogoPNG(width: Int = 64, height: Int = 64) throws -> Data {
         let context = try XCTUnwrap(
             CGContext(
                 data: nil,
-                width: 64,
-                height: 64,
+                width: width,
+                height: height,
                 bitsPerComponent: 8,
                 bytesPerRow: 0,
                 space: CGColorSpaceCreateDeviceRGB(),
                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
             )
         )
-        context.setFillColor(CGColor(red: 0.1, green: 0.45, blue: 0.85, alpha: 1))
-        context.fill(CGRect(x: 0, y: 0, width: 64, height: 64))
+        context.setFillColor(CGColor(red: 0.05, green: 0.16, blue: 0.34, alpha: 1))
+        context.fill(CGRect(x: 4, y: 4, width: width - 8, height: height - 8))
         let image = try XCTUnwrap(context.makeImage())
         let data = NSMutableData()
         let dest = try XCTUnwrap(CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil))

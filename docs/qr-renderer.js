@@ -1,7 +1,62 @@
-// Vector SVG renderer, contrast analytics, presets, and PNG rasterizer.
-// 1:1 mirror of VibeQR/Engine/QRStyle.swift & QRSVGRenderer.swift.
+// Vector SVG renderer, contrast analytics, presets, two-tone & module-baked badge engine, and PNG rasterizer.
+// 1:1 mirror of VibeQR/Engine/QRStyle.swift, QRBadgeProcessor.swift & QRSVGRenderer.swift.
 
-import { ModuleRole, centerCutoutRange } from './qr-engine.js';
+import { ModuleRole, centerCutout } from './qr-engine.js';
+
+export const BUILT_IN_SHAPES = [
+  {
+    id: 'heart',
+    name: 'Heart',
+    evenOdd: false,
+    path: 'M50 88 C47 85 10 61 10 34 C10 19 21 10 34 10 C42 10 47 14 50 20 C53 14 58 10 66 10 C79 10 90 19 90 34 C90 61 53 85 50 88 Z',
+  },
+  {
+    id: 'pulse',
+    name: 'Heart ECG',
+    evenOdd: true,
+    path: 'M50 88 C47 85 10 61 10 34 C10 19 21 10 34 10 C42 10 47 14 50 20 C53 14 58 10 66 10 C79 10 90 19 90 34 C90 61 53 85 50 88 Z M16 44 H35 L42 29 L51 60 L59 38 L65 44 H84 V51 H62 L58 47 L50 71 L41 42 L38 51 H16 Z',
+  },
+  {
+    id: 'cross',
+    name: 'Medical',
+    evenOdd: false,
+    path: 'M38 12 H62 A6 6 0 0 1 68 18 V32 H82 A6 6 0 0 1 88 38 V62 A6 6 0 0 1 82 68 H68 V82 A6 6 0 0 1 62 88 H38 A6 6 0 0 1 32 82 V68 H18 A6 6 0 0 1 12 62 V38 A6 6 0 0 1 18 32 H32 V18 A6 6 0 0 1 38 12 Z',
+  },
+  {
+    id: 'star',
+    name: 'Star',
+    evenOdd: false,
+    path: 'M50 8 L61 36 L91 38 L68 57 L75 87 L50 71 L25 87 L32 57 L9 38 L39 36 Z',
+  },
+  {
+    id: 'shield',
+    name: 'Shield',
+    evenOdd: false,
+    path: 'M50 8 L84 21 V48 C84 70 69 85 50 92 C31 85 16 70 16 48 V21 Z',
+  },
+  {
+    id: 'sparkle',
+    name: 'Sparkle',
+    evenOdd: false,
+    path: 'M50 6 Q54 46 94 50 Q54 54 50 94 Q46 54 6 50 Q46 46 50 6 Z',
+  },
+  {
+    id: 'leaf',
+    name: 'Leaf',
+    evenOdd: true,
+    path: 'M84 14 C46 14 16 34 16 76 C16 80 18 84 22 84 C64 84 86 56 84 14 Z M26 74 C38 58 52 44 70 30 L74 34 C56 48 42 62 30 78 Z',
+  },
+  {
+    id: 'wifi',
+    name: 'Wi-Fi',
+    evenOdd: false,
+    path: 'M50 70 A8 8 0 1 0 50 86 A8 8 0 1 0 50 70 Z M31 59 A27 27 0 0 1 69 59 L62 66 A17 17 0 0 0 38 66 Z M18 46 A45 45 0 0 1 82 46 L75 53 A35 35 0 0 0 25 53 Z M7 34 A61 61 0 0 1 93 34 L86 41 A51 51 0 0 0 14 41 Z',
+  },
+];
+
+export function getBuiltInShape(id) {
+  return BUILT_IN_SHAPES.find((s) => s.id === id) || BUILT_IN_SHAPES[0];
+}
 
 export const STYLE_PRESETS = [
   {
@@ -114,9 +169,10 @@ export const STYLE_PRESETS = [
 
 export function parseHex(hex) {
   const cleaned = String(hex || '#000000').replace('#', '').trim();
-  const full = cleaned.length === 3
-    ? cleaned.split('').map((c) => c + c).join('')
-    : cleaned.padEnd(6, '0').slice(0, 6);
+  const full =
+    cleaned.length === 3
+      ? cleaned.split('').map((c) => c + c).join('')
+      : cleaned.padEnd(6, '0').slice(0, 6);
   const num = parseInt(full, 16);
   return {
     r: ((num >>> 16) & 0xff) / 255,
@@ -138,17 +194,44 @@ export function contrastRatio(hexA, hexB) {
 }
 
 export function hasActiveBadge(style) {
+  if (style.badgeKind === 'shape') return true;
   if (style.badgeKind === 'text') return Boolean((style.badgeText || '').trim());
   if (style.badgeKind === 'image') return Boolean(style.badgeImageDataUrl);
   return false;
+}
+
+export function isBakedIntoModules(style) {
+  return (
+    hasActiveBadge(style) &&
+    (style.badgeKind === 'image' || style.badgeKind === 'shape') &&
+    style.badgeRenderStyle === 'bakedIn'
+  );
 }
 
 export function effectiveErrorCorrection(style) {
   return hasActiveBadge(style) ? 'H' : style.errorCorrection;
 }
 
+export function effectiveMinVersion(style) {
+  if (!hasActiveBadge(style)) return 1;
+  return isBakedIntoModules(style) ? 6 : 3;
+}
+
 export function effectiveBadgeFraction(style) {
-  return hasActiveBadge(style) ? Math.min(Math.max(style.badgeScale, 0.12), 0.26) : 0;
+  const maxFrac = isBakedIntoModules(style) ? 0.3 : 0.26;
+  return hasActiveBadge(style) ? Math.min(Math.max(style.badgeScale, 0.14), maxFrac) : 0;
+}
+
+export function effectiveBadgeAspectRatio(style) {
+  if (!hasActiveBadge(style)) return 1.0;
+  if (style.badgeKind === 'image') {
+    if (style.badgeShape === 'circle' && !isBakedIntoModules(style)) {
+      return 1.0;
+    }
+    const r = Number(style.badgeImageAspectRatio || 1.0);
+    return Math.min(Math.max(Number.isFinite(r) && r > 0 ? r : 1.0, 0.35), 3.2);
+  }
+  return 1.0;
 }
 
 export function analyzeScannability(style) {
@@ -179,12 +262,236 @@ export function analyzeScannability(style) {
   if (style.quietZone < 2) {
     warnings.push('Quiet zone under 2 modules can make cameras miss the code boundary.');
   }
-  if (hasActiveBadge(style) && style.badgeScale > 0.24) {
+  if (hasActiveBadge(style) && style.badgeScale > (isBakedIntoModules(style) ? 0.28 : 0.24)) {
     warnings.push('Large center badges reduce error-correction headroom.');
   }
 
   return { minContrast, isInverted, warnings };
 }
+
+// MARK: - Two-Tone Thresholding & Baked Module Overlay (mirrors QRBadgeProcessor.swift)
+
+export function classifyInkMask(rgba, width, height, threshold = 0.5, invert = false) {
+  const count = width * height;
+  let hasTransparency = false;
+  let minOpaqueLum = 1.0;
+  let maxOpaqueLum = 0.0;
+  let opaqueCount = 0;
+
+  for (let i = 0; i < count; i++) {
+    const p = i * 4;
+    const a = rgba[p + 3] / 255;
+    if (a < 0.78) hasTransparency = true;
+    if (a >= 0.5) {
+      const r = rgba[p] / 255;
+      const g = rgba[p + 1] / 255;
+      const b = rgba[p + 2] / 255;
+      const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      if (lum < minOpaqueLum) minOpaqueLum = lum;
+      if (lum > maxOpaqueLum) maxOpaqueLum = lum;
+      opaqueCount++;
+    }
+  }
+
+  const isFlatTransparentSilhouette = hasTransparency && opaqueCount > 0 && maxOpaqueLum - minOpaqueLum < 0.25;
+  const clampedThresh = Math.min(Math.max(threshold, 0.08), 0.92);
+  const mask = new Uint8Array(count);
+
+  for (let i = 0; i < count; i++) {
+    const p = i * 4;
+    const a = rgba[p + 3] / 255;
+    let isInk = false;
+    if (isFlatTransparentSilhouette) {
+      isInk = a >= clampedThresh;
+    } else if (hasTransparency) {
+      if (a >= 0.35) {
+        const lum = (0.2126 * rgba[p] + 0.7152 * rgba[p + 1] + 0.0722 * rgba[p + 2]) / 255;
+        isInk = 1.0 - lum >= clampedThresh;
+      }
+    } else {
+      const lum = (0.2126 * rgba[p] + 0.7152 * rgba[p + 1] + 0.0722 * rgba[p + 2]) / 255;
+      isInk = 1.0 - lum >= clampedThresh;
+    }
+    mask[i] = (invert ? !isInk : isInk) ? 1 : 0;
+  }
+  return mask;
+}
+
+export function buildBakedOverlayFromMask(matrix, cutout, logoMask) {
+  const bakedDark = new Set();
+  const cleared = new Set();
+  const cols = cutout.width;
+  const rows = cutout.height;
+
+  const isProtected = (x, y) => {
+    const role = matrix.role(x, y);
+    return (
+      role === ModuleRole.FINDER ||
+      role === ModuleRole.SEPARATOR ||
+      role === ModuleRole.FORMAT ||
+      role === ModuleRole.TIMING ||
+      role === ModuleRole.VERSION
+    );
+  };
+
+  for (let dy = 0; dy < rows; dy++) {
+    for (let dx = 0; dx < cols; dx++) {
+      const gx = cutout.minX + dx;
+      const gy = cutout.minY + dy;
+      if (isProtected(gx, gy)) continue;
+      if (logoMask[dy * cols + dx]) {
+        bakedDark.add(gy * matrix.size + gx);
+      }
+    }
+  }
+
+  for (let dy = 0; dy < rows; dy++) {
+    for (let dx = 0; dx < cols; dx++) {
+      if (!logoMask[dy * cols + dx]) continue;
+      const gx = cutout.minX + dx;
+      const gy = cutout.minY + dy;
+      for (let oy = -1; oy <= 1; oy++) {
+        for (let ox = -1; ox <= 1; ox++) {
+          const nx = gx + ox;
+          const ny = gy + oy;
+          if (nx < 0 || nx >= matrix.size || ny < 0 || ny >= matrix.size) continue;
+          if (isProtected(nx, ny)) continue;
+          const nIdx = ny * matrix.size + nx;
+          if (!bakedDark.has(nIdx)) cleared.add(nIdx);
+        }
+      }
+    }
+  }
+
+  return { size: matrix.size, bakedDark, cleared };
+}
+
+export function makeTwoToneDataUrl(imgElement, foregroundHex, threshold = 0.5, invert = false, maxDim = 512) {
+  if (!imgElement || !imgElement.naturalWidth || !imgElement.naturalHeight) return null;
+  const scale = Math.min(1, maxDim / Math.max(imgElement.naturalWidth, imgElement.naturalHeight));
+  const w = Math.max(1, Math.round(imgElement.naturalWidth * scale));
+  const h = Math.max(1, Math.round(imgElement.naturalHeight * scale));
+
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(imgElement, 0, 0, w, h);
+  const imgData = ctx.getImageData(0, 0, w, h);
+  const mask = classifyInkMask(imgData.data, w, h, threshold, invert);
+
+  const { r, g, b } = parseHex(foregroundHex);
+  const fgR = Math.round(r * 255);
+  const fgG = Math.round(g * 255);
+  const fgB = Math.round(b * 255);
+
+  const out = ctx.createImageData(w, h);
+  for (let i = 0; i < w * h; i++) {
+    if (mask[i]) {
+      const p = i * 4;
+      out.data[p] = fgR;
+      out.data[p + 1] = fgG;
+      out.data[p + 2] = fgB;
+      out.data[p + 3] = 255;
+    }
+  }
+  ctx.putImageData(out, 0, 0);
+  return canvas.toDataURL('image/png');
+}
+
+export function sampleImageToModuleMask(imgElement, cols, rows, threshold = 0.5, invert = false) {
+  if (!imgElement || !imgElement.naturalWidth || !imgElement.naturalHeight) {
+    return new Uint8Array(cols * rows);
+  }
+  const superScale = 4;
+  const w = cols * superScale;
+  const h = rows * superScale;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+
+  const imgAspect = imgElement.naturalWidth / imgElement.naturalHeight;
+  const dstAspect = w / h;
+  let dw = w;
+  let dh = h;
+  let dx = 0;
+  let dy = 0;
+  if (imgAspect > dstAspect) {
+    dh = w / imgAspect;
+    dy = (h - dh) / 2;
+  } else {
+    dw = h * imgAspect;
+    dx = (w - dw) / 2;
+  }
+  ctx.drawImage(imgElement, dx, dy, dw, dh);
+  const rgba = ctx.getImageData(0, 0, w, h).data;
+  const fineMask = classifyInkMask(rgba, w, h, threshold, invert);
+
+  const result = new Uint8Array(cols * rows);
+  for (let ry = 0; ry < rows; ry++) {
+    for (let rx = 0; rx < cols; rx++) {
+      let hits = 0;
+      for (let sy = 0; sy < superScale; sy++) {
+        for (let sx = 0; sx < superScale; sx++) {
+          if (fineMask[(ry * superScale + sy) * w + (rx * superScale + sx)]) hits++;
+        }
+      }
+      result[ry * cols + rx] = hits / (superScale * superScale) >= 0.42 ? 1 : 0;
+    }
+  }
+  return result;
+}
+
+export function sampleBuiltInShapeToModuleMask(shapeId, cols, rows, invert = false) {
+  const shape = getBuiltInShape(shapeId);
+  const superScale = 8;
+  const w = cols * superScale;
+  const h = rows * superScale;
+
+  if (typeof document !== 'undefined' && typeof Path2D !== 'undefined') {
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    ctx.scale(w / 100, h / 100);
+    ctx.fillStyle = '#FFFFFF';
+    const path = new Path2D(shape.path);
+    ctx.fill(path, shape.evenOdd ? 'evenodd' : 'nonzero');
+    const rgba = ctx.getImageData(0, 0, w, h).data;
+
+    const result = new Uint8Array(cols * rows);
+    for (let ry = 0; ry < rows; ry++) {
+      for (let rx = 0; rx < cols; rx++) {
+        let sum = 0;
+        for (let sy = 0; sy < superScale; sy++) {
+          for (let sx = 0; sx < superScale; sx++) {
+            sum += rgba[((ry * superScale + sy) * w + (rx * superScale + sx)) * 4 + 3];
+          }
+        }
+        const coverage = sum / (superScale * superScale * 255);
+        const isDark = coverage >= 0.38;
+        result[ry * cols + rx] = (invert ? !isDark : isDark) ? 1 : 0;
+      }
+    }
+    return result;
+  }
+
+  // Analytical fallback for headless/Node environments (heart equation)
+  const result = new Uint8Array(cols * rows);
+  for (let ry = 0; ry < rows; ry++) {
+    for (let rx = 0; rx < cols; rx++) {
+      const nx = ((rx + 0.5) / cols) * 2.4 - 1.2;
+      const ny = -(((ry + 0.5) / rows) * 2.4 - 1.15);
+      const v = Math.pow(nx * nx + ny * ny - 1, 3) - nx * nx * ny * ny * ny;
+      const isDark = v <= 0;
+      result[ry * cols + rx] = (invert ? !isDark : isDark) ? 1 : 0;
+    }
+  }
+  return result;
+}
+
+// MARK: - Layout & SVG Rendering
 
 export function computeLayout(matrix, style) {
   const quiet = Math.max(0, style.quietZone);
@@ -302,7 +609,6 @@ function finderEyeSVGPath(x, y, unit, eyeStyle) {
       roundedRectPath(x + 2 * unit, y + 2 * unit, pupil, pupil, 1.1 * unit, 1.1 * unit, 0.25 * unit, 1.1 * unit)
     );
   }
-  // rounded
   return (
     roundedRectPath(x, y, outer, outer, 2.0 * unit, 2.0 * unit, 2.0 * unit, 2.0 * unit) +
     roundedRectPath(x + unit, y + unit, inner, inner, 1.2 * unit, 1.2 * unit, 1.2 * unit, 1.2 * unit) +
@@ -310,18 +616,66 @@ function finderEyeSVGPath(x, y, unit, eyeStyle) {
   );
 }
 
-function isConnectedNeighbor(matrix, x, y, cutout) {
-  if (!matrix.isDark(x, y)) return false;
+function isRenderedDark(matrix, x, y, plateCutout, bakedOverlay) {
+  if (x < 0 || x >= matrix.size || y < 0 || y >= matrix.size) return false;
   const role = matrix.role(x, y);
   if (role === ModuleRole.FINDER || role === ModuleRole.SEPARATOR) return false;
-  if (cutout && x >= cutout.min && x <= cutout.max && y >= cutout.min && y <= cutout.max) return false;
-  return true;
+  if (bakedOverlay) {
+    const idx = y * matrix.size + x;
+    if (bakedOverlay.bakedDark.has(idx)) return true;
+    if (bakedOverlay.cleared.has(idx)) return false;
+    return matrix.isDark(x, y);
+  }
+  if (
+    plateCutout &&
+    x >= plateCutout.minX &&
+    x <= plateCutout.maxX &&
+    y >= plateCutout.minY &&
+    y <= plateCutout.maxY
+  ) {
+    return false;
+  }
+  return matrix.isDark(x, y);
 }
 
-export function renderSVG(matrix, style, pixelSize = 1024) {
+export function renderSVG(matrix, style, pixelSize = 1024, { badgeImageElement = null } = {}) {
   const metrics = computeLayout(matrix, style);
   const unit = 10;
-  const cutout = centerCutoutRange(matrix.size, effectiveBadgeFraction(style));
+
+  let bakedOverlay = null;
+  let plateCutout = null;
+  const cutout = centerCutout(
+    matrix.size,
+    effectiveBadgeFraction(style),
+    effectiveBadgeAspectRatio(style)
+  );
+
+  if (cutout) {
+    if (isBakedIntoModules(style)) {
+      let mask = null;
+      if (style.badgeKind === 'shape') {
+        mask = sampleBuiltInShapeToModuleMask(
+          style.badgeBuiltInShape || 'heart',
+          cutout.width,
+          cutout.height,
+          Boolean(style.badgeInvert)
+        );
+      } else if (style.badgeKind === 'image' && badgeImageElement) {
+        mask = sampleImageToModuleMask(
+          badgeImageElement,
+          cutout.width,
+          cutout.height,
+          style.badgeThreshold ?? 0.5,
+          Boolean(style.badgeInvert)
+        );
+      }
+      if (mask) {
+        bakedOverlay = buildBakedOverlayFromMask(matrix, cutout, mask);
+      }
+    } else {
+      plateCutout = cutout;
+    }
+  }
 
   const scaleFactor = pixelSize / metrics.canvasWidth;
   const outW = pixelSize;
@@ -340,21 +694,24 @@ export function renderSVG(matrix, style, pixelSize = 1024) {
     defs += `<linearGradient id="qr-fg" x1="${coords[0]}" y1="${coords[1]}" x2="${coords[2]}" y2="${coords[3]}"><stop offset="0%" stop-color="${style.foregroundColor}"/><stop offset="100%" stop-color="${style.gradientEndColor}"/></linearGradient>`;
   }
 
-  let badgeRect = null;
-  if (hasActiveBadge(style) && cutout) {
-    const span = cutout.max - cutout.min + 1;
-    badgeRect = {
-      x: metrics.qrOriginX + cutout.min * unit,
-      y: metrics.qrOriginY + cutout.min * unit,
-      size: span * unit,
+  let badgeBox = null;
+  if (hasActiveBadge(style) && !bakedOverlay && plateCutout) {
+    badgeBox = {
+      x: metrics.qrOriginX + plateCutout.minX * unit,
+      y: metrics.qrOriginY + plateCutout.minY * unit,
+      width: plateCutout.width * unit,
+      height: plateCutout.height * unit,
     };
     if (style.badgeKind === 'image') {
-      const inset = badgeRect.size * 0.12;
-      const imgSize = badgeRect.size - inset * 2;
+      const minSide = Math.min(badgeBox.width, badgeBox.height);
+      const inset = minSide * 0.11;
+      const imgW = badgeBox.width - inset * 2;
+      const imgH = badgeBox.height - inset * 2;
       if (style.badgeShape === 'circle') {
-        defs += `<clipPath id="badge-clip"><circle cx="${fmt(badgeRect.x + badgeRect.size / 2)}" cy="${fmt(badgeRect.y + badgeRect.size / 2)}" r="${fmt(imgSize / 2)}"/></clipPath>`;
+        const r = Math.min(imgW, imgH) * 0.5;
+        defs += `<clipPath id="badge-clip"><circle cx="${fmt(badgeBox.x + badgeBox.width / 2)}" cy="${fmt(badgeBox.y + badgeBox.height / 2)}" r="${fmt(r)}"/></clipPath>`;
       } else {
-        defs += `<clipPath id="badge-clip"><rect x="${fmt(badgeRect.x + inset)}" y="${fmt(badgeRect.y + inset)}" width="${fmt(imgSize)}" height="${fmt(imgSize)}" rx="${fmt(imgSize * 0.18)}"/></clipPath>`;
+        defs += `<clipPath id="badge-clip"><rect x="${fmt(badgeBox.x + inset)}" y="${fmt(badgeBox.y + inset)}" width="${fmt(imgW)}" height="${fmt(imgH)}" rx="${fmt(Math.min(imgW, imgH) * 0.14)}"/></clipPath>`;
       }
     }
   }
@@ -384,10 +741,7 @@ export function renderSVG(matrix, style, pixelSize = 1024) {
   let modulePaths = '';
   for (let y = 0; y < matrix.size; y++) {
     for (let x = 0; x < matrix.size; x++) {
-      if (!matrix.isDark(x, y)) continue;
-      const role = matrix.role(x, y);
-      if (role === ModuleRole.FINDER || role === ModuleRole.SEPARATOR) continue;
-      if (cutout && x >= cutout.min && x <= cutout.max && y >= cutout.min && y <= cutout.max) continue;
+      if (!isRenderedDark(matrix, x, y, plateCutout, bakedOverlay)) continue;
 
       const px = metrics.qrOriginX + x * unit;
       const py = metrics.qrOriginY + y * unit;
@@ -403,10 +757,10 @@ export function renderSVG(matrix, style, pixelSize = 1024) {
           modulePaths += circlePath(px + unit * 0.5, py + unit * 0.5, unit * 0.43);
           break;
         case 'connected': {
-          const top = isConnectedNeighbor(matrix, x, y - 1, cutout);
-          const right = isConnectedNeighbor(matrix, x + 1, y, cutout);
-          const bottom = isConnectedNeighbor(matrix, x, y + 1, cutout);
-          const left = isConnectedNeighbor(matrix, x - 1, y, cutout);
+          const top = isRenderedDark(matrix, x, y - 1, plateCutout, bakedOverlay);
+          const right = isRenderedDark(matrix, x + 1, y, plateCutout, bakedOverlay);
+          const bottom = isRenderedDark(matrix, x, y + 1, plateCutout, bakedOverlay);
+          const left = isRenderedDark(matrix, x - 1, y, plateCutout, bakedOverlay);
           const r = unit * 0.44;
           modulePaths += roundedRectPath(
             px - 0.04,
@@ -449,21 +803,47 @@ export function renderSVG(matrix, style, pixelSize = 1024) {
   }
   svg += `\n  <path d="${eyePaths}" fill="${eyeFill}" fill-rule="evenodd"/>`;
 
-  if (badgeRect) {
+  if (badgeBox) {
+    const minSide = Math.min(badgeBox.width, badgeBox.height);
+    const isInvertedPlate = Boolean(style.badgeInvert) && style.badgeKind === 'shape';
+    const plateFill = isInvertedPlate ? fgFill : style.backgroundColor;
+
     if (style.badgeShape === 'circle') {
-      svg += `\n  <circle cx="${fmt(badgeRect.x + badgeRect.size / 2)}" cy="${fmt(badgeRect.y + badgeRect.size / 2)}" r="${fmt(badgeRect.size / 2)}" fill="${style.backgroundColor}"/>`;
+      svg += `\n  <circle cx="${fmt(badgeBox.x + badgeBox.width / 2)}" cy="${fmt(badgeBox.y + badgeBox.height / 2)}" r="${fmt(minSide / 2)}" fill="${plateFill}"/>`;
     } else {
-      svg += `\n  <rect x="${fmt(badgeRect.x)}" y="${fmt(badgeRect.y)}" width="${fmt(badgeRect.size)}" height="${fmt(badgeRect.size)}" rx="${fmt(badgeRect.size * 0.22)}" fill="${style.backgroundColor}"/>`;
+      svg += `\n  <rect x="${fmt(badgeBox.x)}" y="${fmt(badgeBox.y)}" width="${fmt(badgeBox.width)}" height="${fmt(badgeBox.height)}" rx="${fmt(minSide * 0.22)}" fill="${plateFill}"/>`;
     }
 
-    if (style.badgeKind === 'text') {
+    if (style.badgeKind === 'shape') {
+      const shape = getBuiltInShape(style.badgeBuiltInShape || 'heart');
+      const inset = minSide * 0.14;
+      const side = Math.min(badgeBox.width - inset * 2, badgeBox.height - inset * 2);
+      const tx = badgeBox.x + (badgeBox.width - side) / 2;
+      const ty = badgeBox.y + (badgeBox.height - side) / 2;
+      const scale = side / 100;
+      const shapeFill = isInvertedPlate ? style.backgroundColor : fgFill;
+      const ruleAttr = shape.evenOdd ? ' fill-rule="evenodd"' : '';
+      svg += `\n  <g transform="translate(${fmt(tx)} ${fmt(ty)}) scale(${fmt(scale)})"><path d="${shape.path}" fill="${shapeFill}"${ruleAttr}/></g>`;
+    } else if (style.badgeKind === 'text') {
       const label = (style.badgeText || '').trim();
-      const fontSize = badgeRect.size * (label.length <= 2 ? 0.56 : 0.36);
-      svg += `\n  <text x="${fmt(badgeRect.x + badgeRect.size / 2)}" y="${fmt(badgeRect.y + badgeRect.size / 2)}" text-anchor="middle" dominant-baseline="central" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Rounded', system-ui, sans-serif" font-weight="700" font-size="${fmt(fontSize)}" fill="${style.foregroundColor}">${escapeXML(label)}</text>`;
+      const fontSize = minSide * (label.length <= 2 ? 0.56 : 0.36);
+      svg += `\n  <text x="${fmt(badgeBox.x + badgeBox.width / 2)}" y="${fmt(badgeBox.y + badgeBox.height / 2)}" text-anchor="middle" dominant-baseline="central" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Rounded', system-ui, sans-serif" font-weight="700" font-size="${fmt(fontSize)}" fill="${style.foregroundColor}">${escapeXML(label)}</text>`;
     } else if (style.badgeKind === 'image' && style.badgeImageDataUrl) {
-      const inset = badgeRect.size * 0.12;
-      const imgSize = badgeRect.size - inset * 2;
-      svg += `\n  <image href="${escapeXML(style.badgeImageDataUrl)}" x="${fmt(badgeRect.x + inset)}" y="${fmt(badgeRect.y + inset)}" width="${fmt(imgSize)}" height="${fmt(imgSize)}" preserveAspectRatio="xMidYMid slice" clip-path="url(#badge-clip)"/>`;
+      let href = style.badgeImageDataUrl;
+      if (style.badgeRenderStyle === 'twoTone' && badgeImageElement) {
+        const tinted = makeTwoToneDataUrl(
+          badgeImageElement,
+          style.foregroundColor,
+          style.badgeThreshold ?? 0.5,
+          Boolean(style.badgeInvert)
+        );
+        if (tinted) href = tinted;
+      }
+      const inset = minSide * 0.11;
+      const imgW = badgeBox.width - inset * 2;
+      const imgH = badgeBox.height - inset * 2;
+      // Preserve exact aspect ratio (`meet`) with zero distortion or cropping!
+      svg += `\n  <image href="${escapeXML(href)}" x="${fmt(badgeBox.x + inset)}" y="${fmt(badgeBox.y + inset)}" width="${fmt(imgW)}" height="${fmt(imgH)}" preserveAspectRatio="xMidYMid meet" clip-path="url(#badge-clip)"/>`;
     }
   }
 
@@ -488,8 +868,8 @@ export function renderSVG(matrix, style, pixelSize = 1024) {
   return svg;
 }
 
-export async function renderPNGBlob(matrix, style, pixelSize = 1024) {
-  const svgString = renderSVG(matrix, style, pixelSize);
+export async function renderPNGBlob(matrix, style, pixelSize = 1024, options = {}) {
+  const svgString = renderSVG(matrix, style, pixelSize, options);
   const metrics = computeLayout(matrix, style);
   const outW = pixelSize;
   const outH = Math.round(pixelSize * (metrics.canvasHeight / metrics.canvasWidth));

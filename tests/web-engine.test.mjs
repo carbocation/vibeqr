@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { encodeQR, centerCutoutRange } from '../docs/qr-engine.js';
+import { encodeQR, centerCutout, centerCutoutRange } from '../docs/qr-engine.js';
 import { buildPayload, suggestedFileStem } from '../docs/qr-payload.js';
 import {
+  BUILT_IN_SHAPES,
   STYLE_PRESETS,
   analyzeScannability,
+  classifyInkMask,
   contrastRatio,
   renderSVG,
 } from '../docs/qr-renderer.js';
@@ -129,4 +131,84 @@ test('computes contrast, scannability warnings, and crisp SVG output', () => {
     assert.ok(svg.includes('SCAN &lt;NOW&gt; &amp; GO'));
     assert.ok(svg.includes('fill-rule="evenodd"'));
   }
+});
+
+test('preserves wide logo aspect ratios and renders two-tone & baked-in shapes', () => {
+  const matrix = encodeQR('https://github.com/carbocation/vibeqr', 'H', { minVersion: 6 });
+  const wide = centerCutout(matrix.size, 0.22, 3.0);
+  const square = centerCutout(matrix.size, 0.22, 1.0);
+  assert.ok(wide && square);
+  assert.ok(wide.width > wide.height, 'Wide 3:1 cutout should be wider than tall');
+  assert.equal(square.width, square.height, 'Square cutout should be symmetric');
+
+  // Verify flat white-on-transparent PNG is still recognized as ink
+  const rgba = new Uint8Array([
+    255, 255, 255, 0,
+    255, 255, 255, 255,
+  ]);
+  const mask = classifyInkMask(rgba, 2, 1, 0.5, false);
+  assert.deepEqual(Array.from(mask), [0, 1]);
+
+  // Verify built-in Heart and Heart ECG shapes render cleanly in both Two-Tone and Baked Dots modes
+  for (const shape of BUILT_IN_SHAPES.slice(0, 2)) {
+    for (const renderStyle of ['twoTone', 'bakedIn']) {
+      const svg = renderSVG(
+        matrix,
+        {
+          errorCorrection: 'H',
+          moduleStyle: 'connected',
+          eyeStyle: 'rounded',
+          foregroundColor: '#141724',
+          useGradient: false,
+          gradientEndColor: '#2973D9',
+          gradientDirection: 'diagonal',
+          useCustomEyeColor: false,
+          eyeColor: '#2973D9',
+          backgroundColor: '#FFFFFF',
+          transparentBackground: false,
+          quietZone: 4,
+          frameStyle: 'none',
+          frameCaption: '',
+          badgeKind: 'shape',
+          badgeBuiltInShape: shape.id,
+          badgeRenderStyle: renderStyle,
+          badgeShape: 'roundedSquare',
+          badgeScale: 0.23,
+          badgeInvert: false,
+        },
+        1024
+      );
+      assert.ok(svg.startsWith('<svg '));
+      assert.ok(!svg.includes('<image '), 'Shape SVG should stay 100% vector');
+    }
+  }
+
+  // Verify uploaded image SVG uses preserveAspectRatio="xMidYMid meet" (never crops)
+  const imgSvg = renderSVG(
+    matrix,
+    {
+      errorCorrection: 'H',
+      moduleStyle: 'square',
+      eyeStyle: 'square',
+      foregroundColor: '#000000',
+      useGradient: false,
+      gradientEndColor: '#000000',
+      gradientDirection: 'diagonal',
+      useCustomEyeColor: false,
+      eyeColor: '#000000',
+      backgroundColor: '#FFFFFF',
+      transparentBackground: false,
+      quietZone: 4,
+      frameStyle: 'none',
+      frameCaption: '',
+      badgeKind: 'image',
+      badgeRenderStyle: 'original',
+      badgeShape: 'roundedSquare',
+      badgeScale: 0.22,
+      badgeImageDataUrl: 'data:image/png;base64,iVBORw0KGgo=',
+      badgeImageAspectRatio: 3.0,
+    },
+    1024
+  );
+  assert.ok(imgSvg.includes('preserveAspectRatio="xMidYMid meet"'));
 });

@@ -131,6 +131,7 @@ enum QRFrameStyle: String, CaseIterable, Identifiable, Codable, Sendable {
 
 enum QRBadgeKind: String, CaseIterable, Identifiable, Codable, Sendable {
     case none
+    case shape
     case text
     case image
 
@@ -139,8 +140,87 @@ enum QRBadgeKind: String, CaseIterable, Identifiable, Codable, Sendable {
     var title: String {
         switch self {
         case .none: "None"
-        case .text: "Emoji / Text"
-        case .image: "Logo Image"
+        case .shape: "Shape"
+        case .text: "Emoji"
+        case .image: "Logo"
+        }
+    }
+}
+
+enum QRBadgeRenderStyle: String, CaseIterable, Identifiable, Codable, Sendable {
+    case original
+    case twoTone
+    case bakedIn
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .original: "Original"
+        case .twoTone: "Two-Tone"
+        case .bakedIn: "Baked Dots"
+        }
+    }
+}
+
+enum QRBuiltInShape: String, CaseIterable, Identifiable, Codable, Sendable {
+    case heart
+    case pulse
+    case cross
+    case star
+    case shield
+    case sparkle
+    case leaf
+    case wifi
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .heart: "Heart"
+        case .pulse: "Heart ECG"
+        case .cross: "Medical"
+        case .star: "Star"
+        case .shield: "Shield"
+        case .sparkle: "Sparkle"
+        case .leaf: "Leaf"
+        case .wifi: "Wi-Fi"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .heart: "heart.fill"
+        case .pulse: "waveform.path.ecg"
+        case .cross: "cross.fill"
+        case .star: "star.fill"
+        case .shield: "shield.fill"
+        case .sparkle: "sparkle"
+        case .leaf: "leaf.fill"
+        case .wifi: "wifi"
+        }
+    }
+
+    /// Crisp normalized SVG path data in a 100×100 viewBox (shared 1:1 with docs/qr-renderer.js).
+    var svgPathData: String {
+        switch self {
+        case .heart:
+            return "M50 88 C47 85 10 61 10 34 C10 19 21 10 34 10 C42 10 47 14 50 20 C53 14 58 10 66 10 C79 10 90 19 90 34 C90 61 53 85 50 88 Z"
+        case .pulse:
+            // Heart silhouette with an even-odd ECG pulse cutout across the middle
+            return "M50 88 C47 85 10 61 10 34 C10 19 21 10 34 10 C42 10 47 14 50 20 C53 14 58 10 66 10 C79 10 90 19 90 34 C90 61 53 85 50 88 Z M16 44 H35 L42 29 L51 60 L59 38 L65 44 H84 V51 H62 L58 47 L50 71 L41 42 L38 51 H16 Z"
+        case .cross:
+            return "M38 12 H62 A6 6 0 0 1 68 18 V32 H82 A6 6 0 0 1 88 38 V62 A6 6 0 0 1 82 68 H68 V82 A6 6 0 0 1 62 88 H38 A6 6 0 0 1 32 82 V68 H18 A6 6 0 0 1 12 62 V38 A6 6 0 0 1 18 32 H32 V18 A6 6 0 0 1 38 12 Z"
+        case .star:
+            return "M50 8 L61 36 L91 38 L68 57 L75 87 L50 71 L25 87 L32 57 L9 38 L39 36 Z"
+        case .shield:
+            return "M50 8 L84 21 V48 C84 70 69 85 50 92 C31 85 16 70 16 48 V21 Z"
+        case .sparkle:
+            return "M50 6 Q54 46 94 50 Q54 54 50 94 Q46 54 6 50 Q46 46 50 6 Z"
+        case .leaf:
+            return "M84 14 C46 14 16 34 16 76 C16 80 18 84 22 84 C64 84 86 56 84 14 Z M26 74 C38 58 52 44 70 30 L74 34 C56 48 42 62 30 78 Z"
+        case .wifi:
+            return "M50 70 A8 8 0 1 0 50 86 A8 8 0 1 0 50 70 Z M31 59 A27 27 0 0 1 69 59 L62 66 A17 17 0 0 0 38 66 Z M18 46 A45 45 0 0 1 82 46 L75 53 A35 35 0 0 0 25 53 Z M7 34 A61 61 0 0 1 93 34 L86 41 A51 51 0 0 0 14 41 Z"
         }
     }
 }
@@ -153,7 +233,7 @@ enum QRBadgeShape: String, CaseIterable, Identifiable, Codable, Sendable {
 
     var title: String {
         switch self {
-        case .roundedSquare: "Rounded"
+        case .roundedSquare: "Auto / Rounded"
         case .circle: "Circle"
         }
     }
@@ -181,16 +261,23 @@ struct QRStyleConfiguration: Equatable, Sendable {
     var frameCaption: String = "SCAN ME"
 
     var badgeKind: QRBadgeKind = .none
+    var badgeBuiltInShape: QRBuiltInShape = .heart
     var badgeText: String = "✨"
     var badgeShape: QRBadgeShape = .roundedSquare
-    var badgeScale: Double = 0.20
+    var badgeRenderStyle: QRBadgeRenderStyle = .twoTone
+    var badgeThreshold: Double = 0.50
+    var badgeInvert: Bool = false
+    var badgeScale: Double = 0.21
     var badgeImageData: Data? = nil
     var badgeImageName: String? = nil
+    var badgeImageAspectRatio: Double = 1.0
 
     var hasActiveBadge: Bool {
         switch badgeKind {
         case .none:
             return false
+        case .shape:
+            return true
         case .text:
             return !badgeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         case .image:
@@ -198,14 +285,40 @@ struct QRStyleConfiguration: Equatable, Sendable {
         }
     }
 
+    var isBakedIntoModules: Bool {
+        hasActiveBadge
+            && (badgeKind == .image || badgeKind == .shape)
+            && badgeRenderStyle == .bakedIn
+    }
+
+    /// Aspect ratio used for the center cutout box (`width / height`).
+    /// Preserves the uploaded logo's natural aspect ratio in Auto/Rounded & Baked modes.
+    var effectiveBadgeAspectRatio: Double {
+        guard hasActiveBadge else { return 1.0 }
+        if badgeKind == .image {
+            if badgeShape == .circle && !isBakedIntoModules {
+                return 1.0
+            }
+            return min(max(badgeImageAspectRatio, 0.35), 3.2)
+        }
+        return 1.0
+    }
+
     /// Automatically uses High error correction when a center badge is active
-    /// so clearing center modules never breaks scannability.
+    /// so clearing or baking center modules preserves scannability.
     var effectiveErrorCorrection: QRErrorCorrectionLevel {
         hasActiveBadge ? .high : errorCorrection
     }
 
+    /// Minimum QR version to ensure enough center area for badges and module-baked logos.
+    var effectiveMinVersion: Int {
+        guard hasActiveBadge else { return 1 }
+        return isBakedIntoModules ? 6 : 3
+    }
+
     var effectiveBadgeFraction: Double {
-        hasActiveBadge ? min(max(badgeScale, 0.12), 0.26) : 0
+        let maxFrac = isBakedIntoModules ? 0.30 : 0.26
+        return hasActiveBadge ? min(max(badgeScale, 0.14), maxFrac) : 0
     }
 
     /// Lowest WCAG contrast ratio across active foreground colors vs background.
@@ -244,7 +357,7 @@ struct QRStyleConfiguration: Equatable, Sendable {
         if quietZone < 2 {
             warnings.append("Quiet zone under 2 modules can make cameras miss the code boundary.")
         }
-        if hasActiveBadge && badgeScale > 0.24 {
+        if hasActiveBadge && badgeScale > (isBakedIntoModules ? 0.28 : 0.24) {
             warnings.append("Large center badges reduce error-correction headroom.")
         }
         return warnings

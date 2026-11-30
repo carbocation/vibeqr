@@ -716,6 +716,39 @@ input[type="range"] {
   cursor: pointer;
 }
 
+.shape-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 0.45rem;
+}
+
+.shape-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 0.25rem;
+  padding: 0.45rem 0.25rem;
+  font: inherit;
+  font-size: 0.7rem;
+  font-weight: 600;
+  color: var(--text);
+  background: var(--surface-alt);
+  border: 1.5px solid transparent;
+  border-radius: 9px;
+  cursor: pointer;
+}
+
+.shape-btn svg {
+  inline-size: 1.3rem;
+  block-size: 1.3rem;
+  fill: currentColor;
+}
+
+.shape-btn.active {
+  border-color: var(--brand-accent);
+}
+
 .file-trigger {
   inline-size: 100%;
   text-align: center;

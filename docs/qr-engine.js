@@ -493,18 +493,69 @@ function penaltyScore(modules, size) {
   return result;
 }
 
-export function centerCutoutRange(size, badgeFraction) {
+export function centerCutout(size, badgeFraction, aspectRatio = 1.0) {
   if (!badgeFraction || badgeFraction <= 0) return null;
-  const span = Math.max(3, Math.ceil(size * badgeFraction));
-  const oddSpan = span % 2 === 0 ? span + 1 : span;
-  const half = Math.floor(oddSpan / 2);
+  const clampedAspect = Math.min(
+    Math.max(Number.isFinite(aspectRatio) && aspectRatio > 0 ? aspectRatio : 1.0, 0.35),
+    3.2
+  );
+  const areaBudget = Math.pow(size * badgeFraction, 2);
+
+  let targetW = Math.sqrt(areaBudget * clampedAspect);
+  let targetH = Math.sqrt(areaBudget / clampedAspect);
+
   const center = Math.floor(size / 2);
-  const minCoord = center - half;
-  const maxCoord = center + half;
-  const safeMin = 9;
-  const safeMax = size - 9;
-  if (minCoord < safeMin || maxCoord > safeMax || minCoord > maxCoord) return null;
-  return { min: minCoord, max: maxCoord };
+  const strictMaxSpan = Math.max(0, size - 18);
+  const relaxedMaxSpan = Math.max(0, size - 14);
+
+  let maxW = strictMaxSpan;
+  let maxH = strictMaxSpan;
+  if (clampedAspect > 1.05) {
+    maxW = relaxedMaxSpan;
+  } else if (clampedAspect < 0.95) {
+    maxH = relaxedMaxSpan;
+  }
+
+  if (maxW > 0 && targetW > maxW) {
+    const s = maxW / targetW;
+    targetW *= s;
+    targetH *= s;
+  }
+  if (maxH > 0 && targetH > maxH) {
+    const s = maxH / targetH;
+    targetW *= s;
+    targetH *= s;
+  }
+
+  const toOddSpan = (value, limit) => {
+    const rounded = Math.max(3, Math.round(value));
+    const odd = rounded % 2 === 0 ? rounded + 1 : rounded;
+    const oddLimit = limit % 2 === 0 ? limit - 1 : limit;
+    return Math.min(odd, oddLimit);
+  };
+
+  const spanW = toOddSpan(targetW, maxW);
+  const spanH = toOddSpan(targetH, maxH);
+  if (spanW < 3 || spanH < 3) return null;
+
+  const halfW = Math.floor(spanW / 2);
+  const halfH = Math.floor(spanH / 2);
+  const minX = center - halfW;
+  const maxX = center + halfW;
+  const minY = center - halfH;
+  const maxY = center + halfH;
+
+  if (minX < 7 || maxX > size - 8 || minY < 7 || maxY > size - 8) return null;
+  const clearsVerticalFinders = minY >= 9 && maxY <= size - 9;
+  const clearsHorizontalFinders = minX >= 9 && maxX <= size - 9;
+  if (!clearsVerticalFinders && !clearsHorizontalFinders) return null;
+
+  return { minX, maxX, minY, maxY, width: spanW, height: spanH };
+}
+
+export function centerCutoutRange(size, badgeFraction) {
+  const rect = centerCutout(size, badgeFraction, 1.0);
+  return rect ? { min: rect.minX, max: rect.maxX } : null;
 }
 
 export function encodeQR(text, errorCorrectionKey = 'M', { boostEcl = false, minVersion = 1 } = {}) {

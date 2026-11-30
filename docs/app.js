@@ -1,10 +1,13 @@
 import { encodeQR } from './qr-engine.js';
 import { buildPayload, suggestedFileStem } from './qr-payload.js';
 import {
+  BUILT_IN_SHAPES,
   STYLE_PRESETS,
   analyzeScannability,
   effectiveErrorCorrection,
+  effectiveMinVersion,
   hasActiveBadge,
+  isBakedIntoModules,
   renderPNGBlob,
   renderSVG,
 } from './qr-renderer.js';
@@ -50,12 +53,18 @@ const state = {
     frameStyle: 'none',
     frameCaption: 'SCAN ME',
     badgeKind: 'none',
+    badgeBuiltInShape: 'heart',
     badgeText: '✨',
     badgeShape: 'roundedSquare',
-    badgeScale: 0.2,
+    badgeRenderStyle: 'twoTone',
+    badgeThreshold: 0.5,
+    badgeInvert: false,
+    badgeScale: 0.21,
     badgeImageDataUrl: null,
     badgeImageName: null,
+    badgeImageAspectRatio: 1.0,
   },
+  badgeImageElement: null,
   exportSize: 1024,
   matrix: null,
   lastSVG: '',
@@ -64,7 +73,6 @@ const state = {
 
 const el = (id) => document.getElementById(id);
 
-// BarcodeDetector support check (Chrome/Edge/Android WebView, graceful fallback elsewhere)
 const barcodeDetector =
   typeof window !== 'undefined' && 'BarcodeDetector' in window
     ? new window.BarcodeDetector({ formats: ['qr_code'] })
@@ -89,7 +97,7 @@ function setExportEnabled(enabled) {
   });
 }
 
-function updateECLControls() {
+function updateECLAndBadgeControls() {
   const locked = hasActiveBadge(state.style);
   el('ecl-group').querySelectorAll('.seg-btn').forEach((btn) => {
     btn.disabled = locked;
@@ -98,9 +106,34 @@ function updateECLControls() {
   el('ecl-hint').textContent = locked
     ? 'Automatically set to High (30%) while a center badge is active.'
     : 'Higher levels survive damage or logos better at the cost of denser dots.';
+
+  const baked = isBakedIntoModules(state.style);
+  el('plate-shape-row').classList.toggle('hidden', baked);
+  const scaleInput = el('badge-scale');
+  scaleInput.max = baked ? '30' : '26';
+  if (!baked && Number(scaleInput.value) > 26) {
+    scaleInput.value = '26';
+    state.style.badgeScale = 0.26;
+    el('badge-scale-val').textContent = '26%';
+  }
+  updateRangeProgress(scaleInput);
+
+  el('badge-geometry-hint').textContent = baked
+    ? 'Bakes your two-tone logo directly into the QR module grid with a 1-module halo and High (30%) error correction.'
+    : "Preserves your logo's aspect ratio within the same error-correction area budget and upgrades error correction to High (30%).";
+
+  el('logo-style-controls').classList.toggle('hidden', !state.style.badgeImageDataUrl);
+  el('logo-threshold-controls').classList.toggle(
+    'hidden',
+    state.style.badgeRenderStyle === 'original'
+  );
+
+  // Sync invert checkboxes across Shape and Logo panels
+  el('shape-invert').checked = state.style.badgeInvert;
+  el('logo-invert').checked = state.style.badgeInvert;
 }
 
-async function verifyScannability(matrix, payload, styleSnapshot, seq) {
+async function verifyScannability(matrix, payload, styleSnapshot, badgeImgSnapshot, seq) {
   const analysis = analyzeScannability(styleSnapshot);
   const badgeEl = el('scan-status');
   const contrastEl = el('contrast-meta');
@@ -123,7 +156,9 @@ async function verifyScannability(matrix, payload, styleSnapshot, seq) {
     badgeEl.className = 'status-badge';
     try {
       const verifyStyle = { ...styleSnapshot, transparentBackground: false };
-      const blob = await renderPNGBlob(matrix, verifyStyle, 512);
+      const blob = await renderPNGBlob(matrix, verifyStyle, 512, {
+        badgeImageElement: badgeImgSnapshot,
+      });
       const bitmap = await createImageBitmap(blob);
       const detected = await barcodeDetector.detect(bitmap);
       bitmap.close();
@@ -145,7 +180,6 @@ async function verifyScannability(matrix, payload, styleSnapshot, seq) {
     }
   }
 
-  // Heuristic scannability indicator in browsers without BarcodeDetector
   if (analysis.minContrast < 3.0 && !styleSnapshot.transparentBackground) {
     badgeEl.textContent = '⚠ Low contrast';
     badgeEl.className = 'status-badge error';
@@ -159,7 +193,7 @@ async function verifyScannability(matrix, payload, styleSnapshot, seq) {
 }
 
 function regenerate() {
-  updateECLControls();
+  updateECLAndBadgeControls();
   const payload = buildPayload(state.draft);
   state.lastPayload = payload;
   el('byte-count').textContent = `${new TextEncoder().encode(payload).length} UTF-8 bytes`;
@@ -184,9 +218,12 @@ function regenerate() {
 
   try {
     const ecl = effectiveErrorCorrection(state.style);
-    const matrix = encodeQR(payload, ecl);
+    const minVersion = effectiveMinVersion(state.style);
+    const matrix = encodeQR(payload, ecl, { minVersion });
     state.matrix = matrix;
-    const svg = renderSVG(matrix, state.style, state.exportSize);
+    const svg = renderSVG(matrix, state.style, state.exportSize, {
+      badgeImageElement: state.badgeImageElement,
+    });
     state.lastSVG = svg;
     el('qr-svg-source').value = svg;
     el('qr-svg-host').innerHTML = svg;
@@ -203,7 +240,7 @@ function regenerate() {
     verifySeq += 1;
     const seq = verifySeq;
     const snapshot = { ...state.style };
-    verifyScannability(matrix, payload, snapshot, seq);
+    verifyScannability(matrix, payload, snapshot, state.badgeImageElement, seq);
   } catch (err) {
     state.matrix = null;
     state.lastSVG = '';
@@ -282,7 +319,9 @@ async function handleCopyCommand(button, target, command) {
       if (!navigator.clipboard || typeof ClipboardItem === 'undefined') {
         throw new Error('Image clipboard unsupported');
       }
-      const blob = await renderPNGBlob(state.matrix, state.style, state.exportSize);
+      const blob = await renderPNGBlob(state.matrix, state.style, state.exportSize, {
+        badgeImageElement: state.badgeImageElement,
+      });
       await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
       reportCopy(button, true, 'Copied PNG');
     } catch {
@@ -291,7 +330,6 @@ async function handleCopyCommand(button, target, command) {
   }
 }
 
-// Register exactly one copy command path (Invoker Commands or click fallback)
 if ('CommandEvent' in window) {
   document.addEventListener(
     'command',
@@ -352,14 +390,22 @@ function applyLogoFile(file) {
   if (!file || !file.type.startsWith('image/')) return;
   const reader = new FileReader();
   reader.onload = () => {
-    state.style.badgeKind = 'image';
-    state.style.badgeImageDataUrl = reader.result;
-    state.style.badgeImageName = file.name || 'Logo image';
-    el('logo-name').textContent = state.style.badgeImageName;
-    el('logo-meta').classList.remove('hidden');
-    selectBadgeKind('image');
-    selectInspectorTab('badge');
-    regenerate();
+    const dataUrl = reader.result;
+    const img = new Image();
+    img.onload = () => {
+      state.badgeImageElement = img;
+      state.style.badgeKind = 'image';
+      state.style.badgeImageDataUrl = dataUrl;
+      state.style.badgeImageName = file.name || 'Logo image';
+      state.style.badgeImageAspectRatio =
+        img.naturalWidth && img.naturalHeight ? img.naturalWidth / img.naturalHeight : 1.0;
+      el('logo-name').textContent = state.style.badgeImageName;
+      el('logo-meta').classList.remove('hidden');
+      selectBadgeKind('image');
+      selectInspectorTab('badge');
+      regenerate();
+    };
+    img.src = dataUrl;
   };
   reader.readAsDataURL(file);
 }
@@ -377,9 +423,20 @@ function selectBadgeKind(kind) {
   el('badge-kind-group').querySelectorAll('.seg-btn').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.badgeKind === kind);
   });
+  el('badge-shape-controls').classList.toggle('hidden', kind !== 'shape');
   el('badge-text-controls').classList.toggle('hidden', kind !== 'text');
   el('badge-image-controls').classList.toggle('hidden', kind !== 'image');
   el('badge-geometry-controls').classList.toggle('hidden', kind === 'none');
+}
+
+function syncRenderButtons() {
+  el('logo-render-group').querySelectorAll('.seg-btn').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.logoRender === state.style.badgeRenderStyle);
+  });
+  const shapeMode = state.style.badgeRenderStyle === 'bakedIn' ? 'bakedIn' : 'twoTone';
+  el('shape-render-group').querySelectorAll('.seg-btn').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.shapeRender === shapeMode);
+  });
 }
 
 function initUI() {
@@ -563,12 +620,62 @@ function initUI() {
     });
   });
 
-  // Badge
+  // Badge kind
   el('badge-kind-group').querySelectorAll('.seg-btn').forEach((btn) => {
     btn.addEventListener('click', () => {
       selectBadgeKind(btn.dataset.badgeKind);
       regenerate();
     });
+  });
+
+  // Built-in shapes grid
+  const shapeGrid = el('shape-grid');
+  for (const shape of BUILT_IN_SHAPES) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `shape-btn${shape.id === state.style.badgeBuiltInShape ? ' active' : ''}`;
+    btn.dataset.shapeId = shape.id;
+    btn.innerHTML = `<svg viewBox="0 0 100 100" aria-hidden="true"><path d="${shape.path}"${shape.evenOdd ? ' fill-rule="evenodd"' : ''}/></svg><span>${shape.name}</span>`;
+    btn.addEventListener('click', () => {
+      state.style.badgeBuiltInShape = shape.id;
+      shapeGrid.querySelectorAll('.shape-btn').forEach((b) => b.classList.toggle('active', b === btn));
+      regenerate();
+    });
+    shapeGrid.append(btn);
+  }
+
+  el('shape-render-group').querySelectorAll('.seg-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.style.badgeRenderStyle = btn.dataset.shapeRender;
+      syncRenderButtons();
+      regenerate();
+    });
+  });
+
+  el('logo-render-group').querySelectorAll('.seg-btn').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      state.style.badgeRenderStyle = btn.dataset.logoRender;
+      syncRenderButtons();
+      regenerate();
+    });
+  });
+
+  el('shape-invert').addEventListener('change', (e) => {
+    state.style.badgeInvert = e.target.checked;
+    regenerate();
+  });
+  el('logo-invert').addEventListener('change', (e) => {
+    state.style.badgeInvert = e.target.checked;
+    regenerate();
+  });
+
+  const threshInput = el('badge-threshold');
+  updateRangeProgress(threshInput);
+  threshInput.addEventListener('input', (e) => {
+    state.style.badgeThreshold = Number(e.target.value) / 100;
+    el('badge-threshold-val').textContent = `${e.target.value}%`;
+    updateRangeProgress(e.target);
+    regenerate();
   });
 
   const emojiGrid = el('emoji-grid');
@@ -593,8 +700,10 @@ function initUI() {
   });
 
   el('clear-logo-btn').addEventListener('click', () => {
+    state.badgeImageElement = null;
     state.style.badgeImageDataUrl = null;
     state.style.badgeImageName = null;
+    state.style.badgeImageAspectRatio = 1.0;
     el('logo-meta').classList.add('hidden');
     regenerate();
   });
@@ -619,14 +728,18 @@ function initUI() {
   // Downloads
   el('download-svg-btn').addEventListener('click', () => {
     if (!state.matrix) return;
-    const svg = renderSVG(state.matrix, state.style, state.exportSize);
+    const svg = renderSVG(state.matrix, state.style, state.exportSize, {
+      badgeImageElement: state.badgeImageElement,
+    });
     const blob = new Blob([svg], { type: 'image/svg+xml;charset=utf-8' });
     triggerDownload(blob, `${suggestedFileStem(state.draft)}.svg`);
   });
 
   el('download-png-btn').addEventListener('click', async () => {
     if (!state.matrix) return;
-    const blob = await renderPNGBlob(state.matrix, state.style, state.exportSize);
+    const blob = await renderPNGBlob(state.matrix, state.style, state.exportSize, {
+      badgeImageElement: state.badgeImageElement,
+    });
     triggerDownload(blob, `${suggestedFileStem(state.draft)}.png`);
   });
 
@@ -654,7 +767,6 @@ function initUI() {
     if (file) applyLogoFile(file);
   });
 
-  // Paste image anywhere to set center logo
   window.addEventListener('paste', (e) => {
     const item = Array.from(e.clipboardData?.items || []).find((i) => i.type.startsWith('image/'));
     if (item) {

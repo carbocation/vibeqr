@@ -14,10 +14,17 @@ enum QRSVGRenderer {
         let cornerRadius: Double
     }
 
+    struct BadgeBox: Sendable {
+        let x: Double
+        let y: Double
+        let width: Double
+        let height: Double
+    }
+
     static func layout(for matrix: QRMatrix, style: QRStyleConfiguration) -> LayoutMetrics {
         let quiet = Double(max(0, style.quietZone))
         let totalModules = Double(matrix.size) + quiet * 2
-        let unit = 10.0 // 10 SVG units per module for crisp integer-friendly math
+        let unit = 10.0
         let qrSpan = totalModules * unit
         let caption = style.frameCaption.trimmingCharacters(in: .whitespacesAndNewlines)
         let hasCaption = !caption.isEmpty
@@ -70,7 +77,13 @@ enum QRSVGRenderer {
     ) -> String {
         let metrics = layout(for: matrix, style: style)
         let unit = 10.0
-        let cutout = matrix.centerCutoutRange(badgeFraction: style.effectiveBadgeFraction)
+        let bakedOverlay = QRBadgeProcessor.bakedOverlay(matrix: matrix, style: style)
+        let plateCutout: QRCutoutRect? = bakedOverlay == nil
+            ? matrix.centerCutout(
+                badgeFraction: style.effectiveBadgeFraction,
+                aspectRatio: style.effectiveBadgeAspectRatio
+            )
+            : nil
 
         let scaleFactor = Double(pixelSize) / metrics.canvasWidth
         let outW = pixelSize
@@ -97,20 +110,22 @@ enum QRSVGRenderer {
             """
         }
 
-        let badgeRect = computeBadgeRect(matrix: matrix, style: style, metrics: metrics, unit: unit)
-        if let rect = badgeRect, style.badgeKind == .image {
-            let inset = rect.size * 0.12
-            let imgSize = rect.size - inset * 2
-            let imgX = rect.x + inset
-            let imgY = rect.y + inset
+        let badgeBox = computeBadgeBox(cutout: plateCutout, style: style, metrics: metrics, unit: unit)
+        if let box = badgeBox, style.badgeKind == .image {
+            let inset = min(box.width, box.height) * 0.11
+            let imgW = box.width - inset * 2
+            let imgH = box.height - inset * 2
+            let imgX = box.x + inset
+            let imgY = box.y + inset
             if style.badgeShape == .circle {
+                let r = min(imgW, imgH) * 0.5
                 defs += """
-                <clipPath id="badge-clip"><circle cx="\(fmt(rect.x + rect.size / 2))" cy="\(fmt(rect.y + rect.size / 2))" r="\(fmt(imgSize / 2))"/></clipPath>
+                <clipPath id="badge-clip"><circle cx="\(fmt(box.x + box.width / 2))" cy="\(fmt(box.y + box.height / 2))" r="\(fmt(r))"/></clipPath>
                 """
             } else {
-                let cr = imgSize * 0.18
+                let cr = min(imgW, imgH) * 0.14
                 defs += """
-                <clipPath id="badge-clip"><rect x="\(fmt(imgX))" y="\(fmt(imgY))" width="\(fmt(imgSize))" height="\(fmt(imgSize))" rx="\(fmt(cr))"/></clipPath>
+                <clipPath id="badge-clip"><rect x="\(fmt(imgX))" y="\(fmt(imgY))" width="\(fmt(imgW))" height="\(fmt(imgH))" rx="\(fmt(cr))"/></clipPath>
                 """
             }
         }
@@ -130,11 +145,8 @@ enum QRSVGRenderer {
         } else {
             let bgHex = style.backgroundColor.hexString
             let strokeColor = style.foregroundColor.hexString
-            if style.frameStyle == .card {
-                svg += "\n  <rect x=\"1.5\" y=\"1.5\" width=\"\(fmt(metrics.canvasWidth - 3))\" height=\"\(fmt(metrics.canvasHeight - 3))\" rx=\"\(fmt(metrics.cornerRadius))\" fill=\"\(bgHex)\" stroke=\"\(strokeColor)\" stroke-opacity=\"0.18\" stroke-width=\"3\"/>"
-            } else {
-                // Banner style: full rounded card + bottom colored pill banner
-                svg += "\n  <rect x=\"1.5\" y=\"1.5\" width=\"\(fmt(metrics.canvasWidth - 3))\" height=\"\(fmt(metrics.canvasHeight - 3))\" rx=\"\(fmt(metrics.cornerRadius))\" fill=\"\(bgHex)\" stroke=\"\(strokeColor)\" stroke-opacity=\"0.18\" stroke-width=\"3\"/>"
+            svg += "\n  <rect x=\"1.5\" y=\"1.5\" width=\"\(fmt(metrics.canvasWidth - 3))\" height=\"\(fmt(metrics.canvasHeight - 3))\" rx=\"\(fmt(metrics.cornerRadius))\" fill=\"\(bgHex)\" stroke=\"\(strokeColor)\" stroke-opacity=\"0.18\" stroke-width=\"3\"/>"
+            if style.frameStyle == .banner {
                 let pillPadX = metrics.cardPadding
                 let pillY = metrics.canvasHeight - metrics.bannerHeight
                 let pillW = metrics.canvasWidth - pillPadX * 2
@@ -143,21 +155,19 @@ enum QRSVGRenderer {
             }
         }
 
-        // Data & functional (non-finder) modules
+        // Data, functional (non-finder), and module-baked logo modules
         var modulePaths = ""
         for y in 0..<matrix.size {
             for x in 0..<matrix.size {
-                guard matrix.isDark(x: x, y: y) else { continue }
-                let role = matrix.role(x: x, y: y)
-                if role == .finder || role == .separator { continue }
-                if let cutout, cutout.contains(x), cutout.contains(y) { continue }
+                guard isRenderedDark(matrix: matrix, x: x, y: y, plateCutout: plateCutout, bakedOverlay: bakedOverlay) else {
+                    continue
+                }
 
                 let px = metrics.qrOriginX + Double(x) * unit
                 let py = metrics.qrOriginY + Double(y) * unit
 
                 switch style.moduleStyle {
                 case .square:
-                    // Slight 0.08 bleed prevents anti-aliased seams between adjacent squares
                     modulePaths += "M\(fmt(px - 0.04)) \(fmt(py - 0.04))h\(fmt(unit + 0.08))v\(fmt(unit + 0.08))h\(fmt(-(unit + 0.08)))z"
 
                 case .rounded:
@@ -170,10 +180,10 @@ enum QRSVGRenderer {
                     modulePaths += circlePath(cx: cx, cy: cy, r: r)
 
                 case .connected:
-                    let top = isConnectedNeighbor(matrix: matrix, x: x, y: y - 1, cutout: cutout)
-                    let right = isConnectedNeighbor(matrix: matrix, x: x + 1, y: y, cutout: cutout)
-                    let bottom = isConnectedNeighbor(matrix: matrix, x: x, y: y + 1, cutout: cutout)
-                    let left = isConnectedNeighbor(matrix: matrix, x: x - 1, y: y, cutout: cutout)
+                    let top = isRenderedDark(matrix: matrix, x: x, y: y - 1, plateCutout: plateCutout, bakedOverlay: bakedOverlay)
+                    let right = isRenderedDark(matrix: matrix, x: x + 1, y: y, plateCutout: plateCutout, bakedOverlay: bakedOverlay)
+                    let bottom = isRenderedDark(matrix: matrix, x: x, y: y + 1, plateCutout: plateCutout, bakedOverlay: bakedOverlay)
+                    let left = isRenderedDark(matrix: matrix, x: x - 1, y: y, plateCutout: plateCutout, bakedOverlay: bakedOverlay)
                     let r = unit * 0.44
                     modulePaths += roundedRectPath(
                         x: px - 0.04,
@@ -220,32 +230,64 @@ enum QRSVGRenderer {
         }
         svg += "\n  <path d=\"\(eyePaths)\" fill=\"\(eyeFill)\" fill-rule=\"evenodd\"/>"
 
-        // Center badge
-        if let rect = badgeRect {
-            let plateBg = style.backgroundColor.hexString
+        // Center plate badge (skipped in Baked Into Dots mode since the logo is already baked into modulePaths)
+        if let box = badgeBox {
+            let isInvertedPlate = style.badgeInvert && (style.badgeKind == .shape)
+            let plateFill = isInvertedPlate ? fgFill : style.backgroundColor.hexString
             if style.badgeShape == .circle {
-                let cx = rect.x + rect.size / 2
-                let cy = rect.y + rect.size / 2
-                svg += "\n  <circle cx=\"\(fmt(cx))\" cy=\"\(fmt(cy))\" r=\"\(fmt(rect.size / 2))\" fill=\"\(plateBg)\"/>"
+                let cx = box.x + box.width / 2
+                let cy = box.y + box.height / 2
+                let r = min(box.width, box.height) / 2
+                svg += "\n  <circle cx=\"\(fmt(cx))\" cy=\"\(fmt(cy))\" r=\"\(fmt(r))\" fill=\"\(plateFill)\"/>"
             } else {
-                let cr = rect.size * 0.22
-                svg += "\n  <rect x=\"\(fmt(rect.x))\" y=\"\(fmt(rect.y))\" width=\"\(fmt(rect.size))\" height=\"\(fmt(rect.size))\" rx=\"\(fmt(cr))\" fill=\"\(plateBg)\"/>"
+                let cr = min(box.width, box.height) * 0.22
+                svg += "\n  <rect x=\"\(fmt(box.x))\" y=\"\(fmt(box.y))\" width=\"\(fmt(box.width))\" height=\"\(fmt(box.height))\" rx=\"\(fmt(cr))\" fill=\"\(plateFill)\"/>"
             }
 
             switch style.badgeKind {
             case .none:
                 break
+            case .shape:
+                let inset = min(box.width, box.height) * 0.14
+                let innerW = box.width - inset * 2
+                let innerH = box.height - inset * 2
+                let side = min(innerW, innerH)
+                let tx = box.x + (box.width - side) / 2
+                let ty = box.y + (box.height - side) / 2
+                let scale = side / 100.0
+                let shapeFill = isInvertedPlate ? style.backgroundColor.hexString : fgFill
+                let fillRule = (style.badgeBuiltInShape == .pulse || style.badgeBuiltInShape == .leaf) ? " fill-rule=\"evenodd\"" : ""
+                svg += "\n  <g transform=\"translate(\(fmt(tx)) \(fmt(ty))) scale(\(fmt(scale)))\"><path d=\"\(style.badgeBuiltInShape.svgPathData)\" fill=\"\(shapeFill)\"\(fillRule)/></g>"
+
             case .text:
                 let label = style.badgeText.trimmingCharacters(in: .whitespacesAndNewlines)
-                let fontSize = rect.size * (label.count <= 2 ? 0.56 : 0.36)
-                svg += "\n  <text x=\"\(fmt(rect.x + rect.size / 2))\" y=\"\(fmt(rect.y + rect.size / 2))\" text-anchor=\"middle\" dominant-baseline=\"central\" font-family=\"-apple-system, BlinkMacSystemFont, 'SF Pro Rounded', system-ui, sans-serif\" font-weight=\"700\" font-size=\"\(fmt(fontSize))\" fill=\"\(style.foregroundColor.hexString)\">\(escapeXML(label))</text>"
+                let minSide = min(box.width, box.height)
+                let fontSize = minSide * (label.count <= 2 ? 0.56 : 0.36)
+                svg += "\n  <text x=\"\(fmt(box.x + box.width / 2))\" y=\"\(fmt(box.y + box.height / 2))\" text-anchor=\"middle\" dominant-baseline=\"central\" font-family=\"-apple-system, BlinkMacSystemFont, 'SF Pro Rounded', system-ui, sans-serif\" font-weight=\"700\" font-size=\"\(fmt(fontSize))\" fill=\"\(style.foregroundColor.hexString)\">\(escapeXML(label))</text>"
+
             case .image:
-                if let imageData = style.badgeImageData {
-                    let mime = detectImageMimeType(imageData)
-                    let base64 = imageData.base64EncodedString()
-                    let inset = rect.size * 0.12
-                    let imgSize = rect.size - inset * 2
-                    svg += "\n  <image href=\"data:\(mime);base64,\(base64)\" x=\"\(fmt(rect.x + inset))\" y=\"\(fmt(rect.y + inset))\" width=\"\(fmt(imgSize))\" height=\"\(fmt(imgSize))\" preserveAspectRatio=\"xMidYMid slice\" clip-path=\"url(#badge-clip)\"/>"
+                if let rawData = style.badgeImageData {
+                    let resolvedData: Data
+                    let mime: String
+                    if style.badgeRenderStyle == .twoTone,
+                       let tinted = QRBadgeProcessor.twoTonePNGData(
+                        from: rawData,
+                        foreground: style.foregroundColor,
+                        threshold: style.badgeThreshold,
+                        invert: style.badgeInvert
+                       ) {
+                        resolvedData = tinted
+                        mime = "image/png"
+                    } else {
+                        resolvedData = rawData
+                        mime = detectImageMimeType(rawData)
+                    }
+                    let base64 = resolvedData.base64EncodedString()
+                    let inset = min(box.width, box.height) * 0.11
+                    let imgW = box.width - inset * 2
+                    let imgH = box.height - inset * 2
+                    // Use `meet` to preserve natural aspect ratio with zero distortion or cropping!
+                    svg += "\n  <image href=\"data:\(mime);base64,\(base64)\" x=\"\(fmt(box.x + inset))\" y=\"\(fmt(box.y + inset))\" width=\"\(fmt(imgW))\" height=\"\(fmt(imgH))\" preserveAspectRatio=\"xMidYMid meet\" clip-path=\"url(#badge-clip)\"/>"
                 }
             }
         }
@@ -276,40 +318,38 @@ enum QRSVGRenderer {
 
     // MARK: - Helpers
 
-    private struct SquareRect {
-        let x: Double
-        let y: Double
-        let size: Double
-    }
-
-    private static func computeBadgeRect(
-        matrix: QRMatrix,
+    private static func computeBadgeBox(
+        cutout: QRCutoutRect?,
         style: QRStyleConfiguration,
         metrics: LayoutMetrics,
         unit: Double
-    ) -> SquareRect? {
-        guard style.hasActiveBadge,
-              let cutout = matrix.centerCutoutRange(badgeFraction: style.effectiveBadgeFraction) else {
+    ) -> BadgeBox? {
+        guard style.hasActiveBadge, !style.isBakedIntoModules, let cutout else {
             return nil
         }
-        let spanModules = Double(cutout.upperBound - cutout.lowerBound + 1)
-        let size = spanModules * unit
-        let x = metrics.qrOriginX + Double(cutout.lowerBound) * unit
-        let y = metrics.qrOriginY + Double(cutout.lowerBound) * unit
-        return SquareRect(x: x, y: y, size: size)
+        return BadgeBox(
+            x: metrics.qrOriginX + Double(cutout.minX) * unit,
+            y: metrics.qrOriginY + Double(cutout.minY) * unit,
+            width: Double(cutout.width) * unit,
+            height: Double(cutout.height) * unit
+        )
     }
 
-    private static func isConnectedNeighbor(
+    private static func isRenderedDark(
         matrix: QRMatrix,
         x: Int,
         y: Int,
-        cutout: ClosedRange<Int>?
+        plateCutout: QRCutoutRect?,
+        bakedOverlay: QRBakedModuleOverlay?
     ) -> Bool {
-        guard matrix.isDark(x: x, y: y) else { return false }
+        guard x >= 0, x < matrix.size, y >= 0, y < matrix.size else { return false }
         let role = matrix.role(x: x, y: y)
         if role == .finder || role == .separator { return false }
-        if let cutout, cutout.contains(x), cutout.contains(y) { return false }
-        return true
+        if let bakedOverlay {
+            return bakedOverlay.effectiveDark(matrix: matrix, x: x, y: y)
+        }
+        if let plateCutout, plateCutout.contains(x: x, y: y) { return false }
+        return matrix.isDark(x: x, y: y)
     }
 
     private static func finderEyeSVGPath(x: Double, y: Double, unit: Double, style: QREyeStyle) -> String {

@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { encodeQR, centerCutout, centerCutoutRange } from '../docs/qr-engine.js';
+import { encodeQR, ModuleRole, centerCutout, centerCutoutRange } from '../docs/qr-engine.js';
 import { buildPayload, suggestedFileStem } from '../docs/qr-payload.js';
 import {
   BUILT_IN_SHAPES,
   STYLE_PRESETS,
   analyzeScannability,
+  buildBakedOverlayFromMask,
   classifyInkMask,
   contrastRatio,
   renderSVG,
@@ -211,4 +212,98 @@ test('preserves wide logo aspect ratios and renders two-tone & baked-in shapes',
     1024
   );
   assert.ok(imgSvg.includes('preserveAspectRatio="xMidYMid meet"'));
+});
+
+test('protects alignment modules in baked overlays while preserving logo contours and v6 clarity', () => {
+  // Exact regression case: v7, EC H, centered 11x11 cutout, all-ones logo mask
+  const matrix = encodeQR('https://github.com/carbocation/vibeqr', 'H', { minVersion: 7 });
+  assert.equal(matrix.version, 7);
+  assert.equal(matrix.size, 45);
+
+  const center = Math.floor(matrix.size / 2);
+  const cutout = {
+    minX: center - 5,
+    maxX: center + 5,
+    minY: center - 5,
+    maxY: center + 5,
+    width: 11,
+    height: 11,
+  };
+  const allOnes = new Uint8Array(cutout.width * cutout.height).fill(1);
+  const overlay = buildBakedOverlayFromMask(matrix, cutout, allOnes);
+
+  let alignmentInCutout = 0;
+  let overwrittenAlignment = 0;
+  let bakedDataInCutout = 0;
+
+  for (let y = 0; y < matrix.size; y++) {
+    for (let x = 0; x < matrix.size; x++) {
+      const idx = y * matrix.size + x;
+      const role = matrix.role(x, y);
+      const inCutout = x >= cutout.minX && x <= cutout.maxX && y >= cutout.minY && y <= cutout.maxY;
+      const effectiveDark = overlay.bakedDark.has(idx)
+        ? true
+        : overlay.cleared.has(idx)
+          ? false
+          : matrix.isDark(x, y);
+
+      if (role === ModuleRole.ALIGNMENT) {
+        if (inCutout) alignmentInCutout++;
+        assert.equal(overlay.bakedDark.has(idx), false, `alignment (${x},${y}) must not be in bakedDark`);
+        assert.equal(overlay.cleared.has(idx), false, `alignment (${x},${y}) must not be in cleared`);
+        if (effectiveDark !== matrix.isDark(x, y)) overwrittenAlignment++;
+      } else if (role === ModuleRole.DATA && inCutout) {
+        assert.equal(overlay.bakedDark.has(idx), true, `data module (${x},${y}) in all-ones cutout should be baked dark`);
+        bakedDataInCutout++;
+      }
+    }
+  }
+
+  assert.equal(alignmentInCutout, 25);
+  assert.equal(overwrittenAlignment, 0);
+  assert.equal(bakedDataInCutout, 11 * 11 - 25);
+  // 1-module halo around the 11x11 perimeter is 13*4 - 4 = 48 data modules
+  assert.equal(overlay.cleared.size, 48);
+
+  // Halo around dark logo pixels overlapping a dark alignment edge stays intact,
+  // while alignment modules themselves are never cleared even when adjacent logoMask is 0/1.
+  const sparseMask = new Uint8Array(11 * 11);
+  // (20, 24) is the bottom-left corner of v7's center alignment pattern (dark outer ring);
+  // dx = 20 - 17 = 3, dy = 24 - 17 = 7
+  sparseMask[7 * 11 + 3] = 1;
+  const sparseOverlay = buildBakedOverlayFromMask(matrix, cutout, sparseMask);
+  assert.equal(sparseOverlay.bakedDark.size, 0, 'dark alignment pixel itself stays protected');
+  assert.equal(
+    sparseOverlay.cleared.has(25 * matrix.size + 19),
+    true,
+    'non-protected neighbor of dark logo-coincident alignment pixel keeps 1-module halo'
+  );
+  assert.equal(
+    sparseOverlay.cleared.has(24 * matrix.size + 20),
+    false,
+    'alignment pixel itself is never cleared'
+  );
+
+  // Version 2 at max baked scale (0.30): halo reaches (16, 16), corner of v2's sole alignment pattern at (18, 18)
+  const v2 = encodeQR('A', 'H', { minVersion: 2 });
+  assert.equal(v2.version, 2);
+  const v2Cutout = centerCutout(v2.size, 0.30, 1.0);
+  assert.ok(v2Cutout);
+  const v2Ones = new Uint8Array(v2Cutout.width * v2Cutout.height).fill(1);
+  const v2Overlay = buildBakedOverlayFromMask(v2, v2Cutout, v2Ones);
+  assert.equal(v2.role(16, 16), ModuleRole.ALIGNMENT);
+  assert.equal(v2Overlay.cleared.has(16 * v2.size + 16), false, 'v2 alignment corner must not be cleared by halo');
+
+  // Version 6 (default effectiveMinVersion for baked logos) has no center alignment overlap
+  const v6 = encodeQR('https://github.com/carbocation/vibeqr', 'H', { minVersion: 6 });
+  assert.equal(v6.version, 6);
+  const v6Cutout = centerCutout(v6.size, 0.23, 1.0);
+  assert.ok(v6Cutout);
+  const v6Ones = new Uint8Array(v6Cutout.width * v6Cutout.height).fill(1);
+  const v6Overlay = buildBakedOverlayFromMask(v6, v6Cutout, v6Ones);
+  assert.equal(
+    v6Overlay.bakedDark.size,
+    v6Cutout.width * v6Cutout.height,
+    'v6 centered logo remains 100% uninterrupted by alignment patterns'
+  );
 });

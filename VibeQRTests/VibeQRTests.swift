@@ -186,6 +186,102 @@ final class VibeQRTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testBakedOverlayProtectsAlignmentModulesAndPreservesLogoAppearance() async throws {
+        let payload = "https://github.com/carbocation/vibeqr"
+
+        // Exact regression case: v7, EC H, centered 11x11 cutout, all-ones logo mask
+        let matrix = try QREncoder.encode(text: payload, errorCorrection: .high, minVersion: 7)
+        XCTAssertEqual(matrix.version, 7)
+        XCTAssertEqual(matrix.size, 45)
+
+        let center = matrix.size / 2
+        let cutout = QRCutoutRect(
+            minX: center - 5,
+            maxX: center + 5,
+            minY: center - 5,
+            maxY: center + 5
+        )
+        let allOnes = [Bool](repeating: true, count: cutout.width * cutout.height)
+        let overlay = QRBadgeProcessor.buildBakedOverlay(
+            matrix: matrix,
+            cutout: cutout,
+            logoMask: allOnes
+        )
+
+        var alignmentInCutout = 0
+        var overwrittenAlignment = 0
+        var bakedDataInCutout = 0
+
+        for y in 0..<matrix.size {
+            for x in 0..<matrix.size {
+                let idx = y * matrix.size + x
+                let role = matrix.role(x: x, y: y)
+                let inCutout = cutout.contains(x: x, y: y)
+                let effectiveDark = overlay.effectiveDark(matrix: matrix, x: x, y: y)
+
+                if role == .alignment {
+                    if inCutout { alignmentInCutout += 1 }
+                    XCTAssertFalse(overlay.bakedDark.contains(idx), "alignment (\(x),\(y)) must not be in bakedDark")
+                    XCTAssertFalse(overlay.cleared.contains(idx), "alignment (\(x),\(y)) must not be in cleared")
+                    if effectiveDark != matrix.isDark(x: x, y: y) {
+                        overwrittenAlignment += 1
+                    }
+                } else if role == .data, inCutout {
+                    XCTAssertTrue(overlay.bakedDark.contains(idx), "data module (\(x),\(y)) should be baked dark")
+                    bakedDataInCutout += 1
+                }
+            }
+        }
+
+        XCTAssertEqual(alignmentInCutout, 25)
+        XCTAssertEqual(overwrittenAlignment, 0)
+        XCTAssertEqual(bakedDataInCutout, 11 * 11 - 25)
+        XCTAssertEqual(overlay.cleared.count, 48)
+
+        // Dark logo pixels coinciding with dark alignment edges preserve their 1-module halo
+        var sparseMask = [Bool](repeating: false, count: 11 * 11)
+        sparseMask[7 * 11 + 3] = true // (20, 24): dark outer-ring alignment corner
+        let sparseOverlay = QRBadgeProcessor.buildBakedOverlay(
+            matrix: matrix,
+            cutout: cutout,
+            logoMask: sparseMask
+        )
+        XCTAssertTrue(sparseOverlay.bakedDark.isEmpty)
+        XCTAssertTrue(sparseOverlay.cleared.contains(25 * matrix.size + 19))
+        XCTAssertFalse(sparseOverlay.cleared.contains(24 * matrix.size + 20))
+
+        // Version 2 at max baked scale (0.30): halo reaches (16, 16), corner of v2's sole alignment pattern
+        let v2 = try QREncoder.encode(text: "A", errorCorrection: .high, minVersion: 2)
+        XCTAssertEqual(v2.version, 2)
+        let v2Cutout = try XCTUnwrap(v2.centerCutout(badgeFraction: 0.30, aspectRatio: 1.0))
+        let v2Ones = [Bool](repeating: true, count: v2Cutout.width * v2Cutout.height)
+        let v2Overlay = QRBadgeProcessor.buildBakedOverlay(matrix: v2, cutout: v2Cutout, logoMask: v2Ones)
+        XCTAssertEqual(v2.role(x: 16, y: 16), .alignment)
+        XCTAssertFalse(v2Overlay.cleared.contains(16 * v2.size + 16))
+
+        // Version 6 (default effectiveMinVersion for baked logos) keeps full logo uninterrupted
+        let v6 = try QREncoder.encode(text: payload, errorCorrection: .high, minVersion: 6)
+        XCTAssertEqual(v6.version, 6)
+        let v6Cutout = try XCTUnwrap(v6.centerCutout(badgeFraction: 0.23, aspectRatio: 1.0))
+        let v6Ones = [Bool](repeating: true, count: v6Cutout.width * v6Cutout.height)
+        let v6Overlay = QRBadgeProcessor.buildBakedOverlay(matrix: v6, cutout: v6Cutout, logoMask: v6Ones)
+        XCTAssertEqual(v6Overlay.bakedDark.count, v6Cutout.width * v6Cutout.height)
+
+        // End-to-end Vision round-trip on v7 with baked-in shape and protected alignment
+        var v7Style = QRStyleConfiguration()
+        v7Style.badgeKind = .shape
+        v7Style.badgeBuiltInShape = .heart
+        v7Style.badgeRenderStyle = .bakedIn
+        v7Style.badgeScale = 0.23
+        let v7State = await QRScanVerifier.verify(
+            matrix: matrix,
+            style: v7Style,
+            expectedPayload: payload
+        )
+        XCTAssertEqual(v7State, .verified, "v7 baked-in logo with protected alignment should decode via Vision")
+    }
+
     // MARK: - Payload Builders
 
     func testWiFiPayloadEscaping() {

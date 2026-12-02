@@ -156,15 +156,33 @@ enum QRBadgeProcessor {
             return nil
         }
 
+        return buildBakedOverlay(matrix: matrix, cutout: cutout, logoMask: logoMask)
+    }
+
+    /// Builds a module-baked overlay from an explicit cutout rectangle and binary logo mask,
+    /// protecting all QR functional modules (including alignment patterns) while preserving
+    /// a 1-module halo around dark logo modules. Mirrors `buildBakedOverlayFromMask` in `docs/qr-renderer.js`.
+    static func buildBakedOverlay(
+        matrix: QRMatrix,
+        cutout: QRCutoutRect,
+        logoMask: [Bool]
+    ) -> QRBakedModuleOverlay {
+        let cols = cutout.width
+        let rows = cutout.height
         var bakedDark = Set<Int>()
         var cleared = Set<Int>()
 
         func isProtected(_ x: Int, _ y: Int) -> Bool {
             let role = matrix.role(x: x, y: y)
-            return role == .finder || role == .separator || role == .format || role == .timing || role == .version
+            return role == .finder
+                || role == .separator
+                || role == .alignment
+                || role == .format
+                || role == .timing
+                || role == .version
         }
 
-        // First mark dark logo modules inside the cutout, and clear interior light pixels of the logo bounding box.
+        // First mark dark logo modules inside the cutout, skipping all protected function modules.
         for dy in 0..<rows {
             for dx in 0..<cols {
                 let gx = cutout.minX + dx
@@ -177,13 +195,15 @@ enum QRBadgeProcessor {
             }
         }
 
-        // Add a clean 1-module light halo around every dark logo module so the shape pops clearly
-        // while letting real QR data modules hug the contour tightly.
+        // Add a clean 1-module light halo around every dark logo module (including protected
+        // alignment modules that are already dark and overlap the logo silhouette) so the contour
+        // pops clearly while leaving all protected function modules untouched.
         for dy in 0..<rows {
             for dx in 0..<cols {
                 guard logoMask[dy * cols + dx] else { continue }
                 let gx = cutout.minX + dx
                 let gy = cutout.minY + dy
+                guard !isProtected(gx, gy) || matrix.isDark(x: gx, y: gy) else { continue }
                 for oy in -1...1 {
                     for ox in -1...1 {
                         let nx = gx + ox

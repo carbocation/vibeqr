@@ -328,6 +328,7 @@ export function buildBakedOverlayFromMask(matrix, cutout, logoMask) {
     return (
       role === ModuleRole.FINDER ||
       role === ModuleRole.SEPARATOR ||
+      role === ModuleRole.ALIGNMENT ||
       role === ModuleRole.FORMAT ||
       role === ModuleRole.TIMING ||
       role === ModuleRole.VERSION
@@ -350,6 +351,7 @@ export function buildBakedOverlayFromMask(matrix, cutout, logoMask) {
       if (!logoMask[dy * cols + dx]) continue;
       const gx = cutout.minX + dx;
       const gy = cutout.minY + dy;
+      if (isProtected(gx, gy) && !matrix.isDark(gx, gy)) continue;
       for (let oy = -1; oy <= 1; oy++) {
         for (let ox = -1; ox <= 1; ox++) {
           const nx = gx + ox;

@@ -505,7 +505,7 @@ struct InspectorPanelView: View {
 
                     Text(
                         style.isBakedIntoModules
-                            ? "Bakes your two-tone logo into the QR module grid with a 1-module halo, logo-aware mask optimization, and live Reed-Solomon headroom checks."
+                            ? "Bakes your two-tone logo into the QR module grid with a 1-module halo, GF(2) padding-bit solving, logo-aware mask optimization, and live Reed-Solomon headroom checks."
                             : "Preserves your logo's aspect ratio within the same error-correction area budget and upgrades error correction to High (30%)."
                     )
                     .font(.caption)

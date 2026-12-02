@@ -321,6 +321,53 @@ final class VibeQRTests: XCTestCase {
         XCTAssertEqual(visionState, .verified, "45% baked-in Heart with logo-aware mask should decode via Vision")
     }
 
+    @MainActor
+    func testGF2PaddingSolverReducesRSErrorsAndDecodesViaVision() async throws {
+        // Short payload leaves free padding bits in every RS block on v6 (datLen = 15/block)
+        let shortPayload = "vibe.qr"
+        var style = QRStyleConfiguration()
+        style.badgeKind = .shape
+        style.badgeBuiltInShape = .heart
+        style.badgeRenderStyle = .bakedIn
+        style.badgeScale = 0.50
+
+        var solvedOverlay: QRBakedModuleOverlay?
+        let solvedMatrix = try QREncoder.encode(
+            text: shortPayload,
+            errorCorrection: .high,
+            minVersion: 6,
+            bakedOverlayForMatrix: { preview in
+                let overlay = QRBadgeProcessor.bakedOverlay(matrix: preview, style: style)
+                solvedOverlay = overlay
+                return overlay
+            }
+        )
+        let budget = QREncoder.evaluateReedSolomonBudget(matrix: solvedMatrix, overlay: solvedOverlay)
+        XCTAssertTrue(budget.isDecodable)
+        XCTAssertEqual(budget.blockErrors[1], 0)
+        XCTAssertEqual(budget.blockErrors[2], 0)
+        XCTAssertEqual(budget.blockErrors[3], 0)
+        XCTAssertLessThanOrEqual(budget.maxBlockErrors, 6)
+
+        // Verify both the solved QR with baked overlay AND raw solved QR decode to the exact original payload
+        let stateWithLogo = await QRScanVerifier.verify(
+            matrix: solvedMatrix,
+            style: style,
+            expectedPayload: shortPayload
+        )
+        XCTAssertEqual(stateWithLogo, .verified, "50% GF(2)-solved Heart must decode cleanly via Vision")
+
+        var plainStyle = QRStyleConfiguration()
+        plainStyle.moduleStyle = .square
+        plainStyle.eyeStyle = .square
+        let stateRaw = await QRScanVerifier.verify(
+            matrix: solvedMatrix,
+            style: plainStyle,
+            expectedPayload: shortPayload
+        )
+        XCTAssertEqual(stateRaw, .verified, "Raw GF(2)-solved QR matrix must decode to exact original payload")
+    }
+
     // MARK: - Payload Builders
 
     func testWiFiPayloadEscaping() {

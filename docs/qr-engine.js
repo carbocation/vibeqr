@@ -414,12 +414,25 @@ function buildInterleavedCodewordBlockMap(version, ecl) {
   const shortBlockLen = Math.floor(rawCodewords / numBlocks);
   const maxBlockLen = shortBlockLen + 1;
 
+  const blockDataLens = new Int32Array(numBlocks);
+  const blockDataOffsets = new Int32Array(numBlocks);
+  let dataOffset = 0;
+  for (let b = 0; b < numBlocks; b++) {
+    const datLen = shortBlockLen - blockEccLen + (b < numShortBlocks ? 0 : 1);
+    blockDataLens[b] = datLen;
+    blockDataOffsets[b] = dataOffset;
+    dataOffset += datLen;
+  }
+
   const cwToBlock = new Uint8Array(rawCodewords);
+  const cwToLocalByte = new Uint16Array(rawCodewords);
   let cw = 0;
   for (let i = 0; i < maxBlockLen; i++) {
     for (let j = 0; j < numBlocks; j++) {
       if (i !== shortBlockLen - blockEccLen || j >= numShortBlocks) {
-        cwToBlock[cw++] = j;
+        cwToBlock[cw] = j;
+        cwToLocalByte[cw] = i < blockDataLens[j] ? i : i - (j < numShortBlocks ? 1 : 0);
+        cw++;
       }
     }
   }
@@ -428,8 +441,182 @@ function buildInterleavedCodewordBlockMap(version, ecl) {
     blockEccLen,
     rawCodewords,
     maxCorrectablePerBlock: Math.floor(blockEccLen / 2),
+    blockDataLens,
+    blockDataOffsets,
     cwToBlock,
+    cwToLocalByte,
   };
+}
+
+function bitsetGet(row, bit) {
+  return ((row[bit >>> 5] >>> (bit & 31)) & 1) !== 0;
+}
+
+function bitsetSet(row, bit) {
+  row[bit >>> 5] |= 1 << (bit & 31);
+}
+
+function precomputePaddingBasis(dataBytes, usedDataBytes, blockInfo) {
+  const { numBlocks, blockEccLen, blockDataLens, blockDataOffsets } = blockInfo;
+  const rsDivisor = rsComputeDivisor(blockEccLen);
+  const blockBaseCW = new Array(numBlocks);
+  const blockFreeVars = new Array(numBlocks);
+  let hasAnyFree = false;
+
+  for (let b = 0; b < numBlocks; b++) {
+    const dl = blockDataLens[b];
+    const offset = blockDataOffsets[b];
+    const totalBytes = dl + blockEccLen;
+    const baseDat = dataBytes.slice(offset, offset + dl);
+    const baseEcc = rsComputeRemainder(baseDat, rsDivisor);
+    const baseCW = new Uint8Array(totalBytes);
+    baseCW.set(baseDat, 0);
+    baseCW.set(baseEcc, dl);
+    blockBaseCW[b] = baseCW;
+
+    const freeVars = [];
+    for (let lb = 0; lb < dl; lb++) {
+      if (offset + lb >= usedDataBytes) {
+        for (let bit = 0; bit < 8; bit++) {
+          const unitDat = new Uint8Array(dl);
+          unitDat[lb] = 1 << (7 - bit);
+          const unitEcc = rsComputeRemainder(unitDat, rsDivisor);
+          const vec = new Uint8Array(totalBytes);
+          vec[lb] = 1 << (7 - bit);
+          vec.set(unitEcc, dl);
+          freeVars.push({ lb, bit, vec });
+        }
+      }
+    }
+    if (freeVars.length > 0) hasAnyFree = true;
+    blockFreeVars[b] = freeVars;
+  }
+
+  return hasAnyFree ? { blockBaseCW, blockFreeVars } : null;
+}
+
+function solvePaddingForMask(
+  baseDataBytes,
+  mask,
+  size,
+  overlay,
+  blockInfo,
+  dataBitModules,
+  paddingBasis
+) {
+  const { numBlocks, rawCodewords, blockDataOffsets, cwToBlock, cwToLocalByte } = blockInfo;
+  const { blockBaseCW, blockFreeVars } = paddingBasis;
+  const solvedData = baseDataBytes.slice();
+
+  for (let b = 0; b < numBlocks; b++) {
+    const freeVars = blockFreeVars[b];
+    const numFree = freeVars.length;
+    if (numFree === 0) continue;
+
+    const baseCW = blockBaseCW[b];
+    const numWords = (numFree + 32) >>> 5;
+    const cwTargets = [];
+
+    for (let cw = 0; cw < rawCodewords; cw++) {
+      if (cwToBlock[cw] !== b) continue;
+      const localByte = cwToLocalByte[cw];
+      const eqs = [];
+      const baseBit = cw * 8;
+      for (let k = 0; k < 8; k++) {
+        const modIdx = dataBitModules[baseBit + k];
+        let want = -1;
+        if (overlay.bakedDark.has(modIdx)) want = 1;
+        else if (overlay.cleared.has(modIdx)) want = 0;
+        if (want === -1) continue;
+
+        const x = modIdx % size;
+        const y = Math.floor(modIdx / size);
+        const unmaskedWant = want ^ (maskInvert(mask, x, y) ? 1 : 0);
+        const curVal = (baseCW[localByte] >>> (7 - k)) & 1;
+        const rhs = unmaskedWant ^ curVal;
+
+        const row = new Uint32Array(numWords);
+        for (let f = 0; f < numFree; f++) {
+          if ((freeVars[f].vec[localByte] >>> (7 - k)) & 1) {
+            bitsetSet(row, f);
+          }
+        }
+        if (rhs !== 0) {
+          bitsetSet(row, numFree);
+        }
+        eqs.push(row);
+      }
+      if (eqs.length > 0) {
+        cwTargets.push({ cw, eqs });
+      }
+    }
+
+    if (cwTargets.length === 0) continue;
+    cwTargets.sort((a, c) => a.eqs.length - c.eqs.length || a.cw - c.cw);
+
+    const basis = new Array(numFree).fill(null);
+
+    for (const target of cwTargets) {
+      const tempPivots = [];
+      const tempRows = new Map();
+      let consistent = true;
+
+      for (let e = 0; e < target.eqs.length; e++) {
+        const r = target.eqs[e].slice();
+        for (let p = 0; p < numFree; p++) {
+          if (!bitsetGet(r, p)) continue;
+          const bRow = basis[p] || tempRows.get(p);
+          if (bRow) {
+            for (let w = 0; w < numWords; w++) r[w] ^= bRow[w];
+          }
+        }
+        let pivot = -1;
+        for (let p = 0; p < numFree; p++) {
+          if (bitsetGet(r, p)) {
+            pivot = p;
+            break;
+          }
+        }
+        if (pivot === -1) {
+          if (bitsetGet(r, numFree)) {
+            consistent = false;
+            break;
+          }
+          continue;
+        }
+        tempPivots.push(pivot);
+        tempRows.set(pivot, r);
+      }
+
+      if (consistent) {
+        for (const p of tempPivots) {
+          basis[p] = tempRows.get(p);
+        }
+      }
+    }
+
+    const sol = new Uint8Array(numFree);
+    for (let p = numFree - 1; p >= 0; p--) {
+      const row = basis[p];
+      if (!row) continue;
+      let val = bitsetGet(row, numFree) ? 1 : 0;
+      for (let j = p + 1; j < numFree; j++) {
+        if (sol[j] && bitsetGet(row, j)) {
+          val ^= 1;
+        }
+      }
+      sol[p] = val;
+    }
+
+    const offset = blockDataOffsets[b];
+    for (let f = 0; f < numFree; f++) {
+      if (sol[f]) {
+        solvedData[offset + freeVars[f].lb] ^= 1 << (7 - freeVars[f].bit);
+      }
+    }
+  }
+
+  return solvedData;
 }
 
 function buildDataBitLayout(size, roles, rawCodewords) {
@@ -709,6 +896,7 @@ export function encodeQR(
   appendBits(bits, 0, termBits);
   const padZeroBits = (8 - (bits.length % 8)) % 8;
   appendBits(bits, 0, padZeroBits);
+  const usedDataBytes = bits.length / 8;
 
   let padByte = 0xec;
   while (bits.length < dataCapacityBits) {
@@ -723,24 +911,30 @@ export function encodeQR(
     }
   }
 
-  const allCodewords = addEccAndInterleave(dataBytes, version, effectiveEcl);
   const size = version * 4 + 17;
-  const baseModules = new Uint8Array(size * size);
+  const functionModules = new Uint8Array(size * size);
   const isFunction = new Uint8Array(size * size);
   const roles = new Uint8Array(size * size);
 
-  drawFunctionPatterns(version, size, effectiveEcl, baseModules, isFunction, roles);
+  drawFunctionPatterns(version, size, effectiveEcl, functionModules, isFunction, roles);
+
+  const allCodewords = addEccAndInterleave(dataBytes, version, effectiveEcl);
+  const baseModules = functionModules.slice();
   drawCodewords(allCodewords, size, isFunction, baseModules);
 
   let bakedOverlay = null;
   let blockInfo = null;
   let dataBitModules = null;
+  let paddingBasis = null;
   if (typeof bakedOverlayForMatrix === 'function') {
     const previewMatrix = makeMatrixObject(version, size, effectiveEcl.id, 0, mode, baseModules, roles);
     bakedOverlay = bakedOverlayForMatrix(previewMatrix);
     if (bakedOverlay && (bakedOverlay.bakedDark.size > 0 || bakedOverlay.cleared.size > 0)) {
       blockInfo = buildInterleavedCodewordBlockMap(version, effectiveEcl);
       dataBitModules = buildDataBitLayout(size, roles, blockInfo.rawCodewords);
+      if (usedDataBytes < dataCapacityBytes) {
+        paddingBasis = precomputePaddingBasis(dataBytes, usedDataBytes, blockInfo);
+      }
     }
   }
 
@@ -751,7 +945,23 @@ export function encodeQR(
   let bestModules = baseModules;
 
   for (let mask = 0; mask < 8; mask++) {
-    const candidate = baseModules.slice();
+    let candidate;
+    if (paddingBasis && blockInfo && dataBitModules && bakedOverlay) {
+      const solvedData = solvePaddingForMask(
+        dataBytes,
+        mask,
+        size,
+        bakedOverlay,
+        blockInfo,
+        dataBitModules,
+        paddingBasis
+      );
+      const solvedCodewords = addEccAndInterleave(solvedData, version, effectiveEcl);
+      candidate = functionModules.slice();
+      drawCodewords(solvedCodewords, size, isFunction, candidate);
+    } else {
+      candidate = baseModules.slice();
+    }
     applyMask(mask, size, isFunction, candidate);
     drawFormatBits(effectiveEcl, mask, size, candidate, isFunction, roles);
     const penalty = penaltyScore(candidate, size);

@@ -387,3 +387,64 @@ test('evaluates Reed-Solomon budget and optimizes mask for larger baked-in logos
   const bud45 = evaluateReedSolomonBudget(opt45, buildBakedOverlayFromMask(opt45, cut, heartMask));
   assert.equal(bud45.isDecodable, true);
 });
+
+test('solves unused GF(2) padding bits to eliminate Reed-Solomon errors under baked logos', () => {
+  // Short payload (< 13 bytes) leaves free padding bits in every RS block on v6 (datLen = 15/block)
+  const shortPayload = 'vibe.qr';
+  const style = {
+    errorCorrection: 'H',
+    badgeKind: 'shape',
+    badgeBuiltInShape: 'heart',
+    badgeRenderStyle: 'bakedIn',
+    badgeScale: 0.5,
+    badgeInvert: false,
+  };
+
+  let shortOverlay = null;
+  const solvedShort = encodeQR(shortPayload, 'H', {
+    minVersion: 6,
+    bakedOverlayForMatrix: (preview) => {
+      shortOverlay = bakedOverlayForStyle(preview, style);
+      return shortOverlay;
+    },
+  });
+  const shortBudget = evaluateReedSolomonBudget(solvedShort, shortOverlay);
+  assert.equal(shortBudget.isDecodable, true);
+  assert.equal(shortBudget.blockErrors[1], 0);
+  assert.equal(shortBudget.blockErrors[2], 0);
+  assert.equal(shortBudget.blockErrors[3], 0);
+  assert.ok(
+    shortBudget.maxBlockErrors <= 6,
+    `expected GF(2) solver to keep 50% v6 heart <= 6 errors/block for short payload, got ${shortBudget.maxBlockErrors}`
+  );
+  assert.ok(shortBudget.totalCorruptedCodewords <= 6);
+
+  // Standard 37-byte URL on v6: blocks 2 & 3 have free padding bytes, slashing total errors vs mask-only
+  const stdUrl = 'https://github.com/carbocation/vibeqr';
+  let stdOverlay = null;
+  const solvedStd = encodeQR(stdUrl, 'H', {
+    minVersion: 6,
+    bakedOverlayForMatrix: (preview) => {
+      stdOverlay = bakedOverlayForStyle(preview, style);
+      return stdOverlay;
+    },
+  });
+  const stdBudget = evaluateReedSolomonBudget(solvedStd, stdOverlay);
+  assert.equal(stdBudget.isDecodable, true);
+  assert.equal(stdBudget.blockErrors[3], 0, 'block 3 has 15 free padding bytes and should reach 0 RS errors');
+  assert.ok(stdBudget.totalCorruptedCodewords <= 32);
+
+  // Zero free padding bytes (payload fills v6 EC H capacity of 58 bytes): falls back cleanly
+  const fullPayload = 'a'.repeat(58);
+  let fullOverlay = null;
+  const solvedFull = encodeQR(fullPayload, 'H', {
+    minVersion: 6,
+    bakedOverlayForMatrix: (preview) => {
+      fullOverlay = bakedOverlayForStyle(preview, { ...style, badgeScale: 0.35 });
+      return fullOverlay;
+    },
+  });
+  const fullBudget = evaluateReedSolomonBudget(solvedFull, fullOverlay);
+  assert.equal(solvedFull.version, 6);
+  assert.equal(fullBudget.isDecodable, true);
+});

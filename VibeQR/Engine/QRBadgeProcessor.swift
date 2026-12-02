@@ -126,7 +126,8 @@ enum QRBadgeProcessor {
         guard style.isBakedIntoModules,
               let cutout = matrix.centerCutout(
                 badgeFraction: style.effectiveBadgeFraction,
-                aspectRatio: style.effectiveBadgeAspectRatio
+                aspectRatio: style.effectiveBadgeAspectRatio,
+                allowFinderCorners: true
               ) else {
             return nil
         }

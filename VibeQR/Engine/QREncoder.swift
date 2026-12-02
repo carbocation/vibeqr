@@ -157,7 +157,14 @@ struct QRMatrix: Equatable, Sendable {
     /// Computes an area-budgeted, centered integer module rectangle that respects `aspectRatio`
     /// (`width / height`) while preserving the same error-correction budget as a square cutout
     /// of side `badgeFraction * size`. Strictly clears all finder, separator, format, and timing strips.
-    func centerCutout(badgeFraction: Double, aspectRatio: Double = 1.0) -> QRCutoutRect? {
+    /// When `allowFinderCorners` is true (for module-baked overlays whose protected-role check shields
+    /// finder, separator, format, timing, version, and alignment modules per-cell), both axes may expand
+    /// up to `size - 14` so non-rectangular shapes can grow larger without touching corner eyes.
+    func centerCutout(
+        badgeFraction: Double,
+        aspectRatio: Double = 1.0,
+        allowFinderCorners: Bool = false
+    ) -> QRCutoutRect? {
         guard badgeFraction > 0 else { return nil }
         let clampedAspect = min(max(aspectRatio.isFinite ? aspectRatio : 1.0, 0.35), 3.2)
         let areaBudget = pow(Double(size) * badgeFraction, 2.0)
@@ -172,7 +179,10 @@ struct QRMatrix: Equatable, Sendable {
 
         let maxW: Int
         let maxH: Int
-        if clampedAspect > 1.05 {
+        if allowFinderCorners {
+            maxW = relaxedMaxSpan
+            maxH = relaxedMaxSpan
+        } else if clampedAspect > 1.05 {
             maxH = strictMaxSpan
             maxW = relaxedMaxSpan
         } else if clampedAspect < 0.95 {
@@ -215,9 +225,11 @@ struct QRMatrix: Equatable, Sendable {
 
         // Double-check finder/format/timing safety bounds.
         guard minX >= 7, maxX <= size - 8, minY >= 7, maxY <= size - 8 else { return nil }
-        let clearsVerticalFinders = minY >= 9 && maxY <= size - 9
-        let clearsHorizontalFinders = minX >= 9 && maxX <= size - 9
-        guard clearsVerticalFinders || clearsHorizontalFinders else { return nil }
+        if !allowFinderCorners {
+            let clearsVerticalFinders = minY >= 9 && maxY <= size - 9
+            let clearsHorizontalFinders = minX >= 9 && maxX <= size - 9
+            guard clearsVerticalFinders || clearsHorizontalFinders else { return nil }
+        }
 
         return QRCutoutRect(minX: minX, maxX: maxX, minY: minY, maxY: maxY)
     }
@@ -395,7 +407,7 @@ enum QREncoder {
         var bakedOverlay: QRBakedModuleOverlay?
         var blockInfo: InterleavedCodewordBlockMap?
         var dataBitModules: [Int]?
-        var paddingBasis: PaddingBasis?
+        var paddingPlans: [BlockPaddingPlan?]?
         if let provider = bakedOverlayForMatrix {
             let previewMatrix = QRMatrix(
                 version: version,
@@ -410,13 +422,17 @@ enum QREncoder {
                (!overlay.bakedDark.isEmpty || !overlay.cleared.isEmpty) {
                 bakedOverlay = overlay
                 let info = buildInterleavedCodewordBlockMap(version: version, ecl: effectiveEcl)
+                let layout = buildDataBitLayout(size: size, roles: roles, rawCodewords: info.rawCodewords)
                 blockInfo = info
-                dataBitModules = buildDataBitLayout(size: size, roles: roles, rawCodewords: info.rawCodewords)
+                dataBitModules = layout
                 if usedDataBytes < dataCapacityBytes {
-                    paddingBasis = precomputePaddingBasis(
+                    paddingPlans = precomputePaddingPlans(
                         dataBytes: dataBytes,
                         usedDataBytes: usedDataBytes,
-                        blockInfo: info
+                        size: size,
+                        overlay: overlay,
+                        blockInfo: info,
+                        dataBitModules: layout
                     )
                 }
             }
@@ -430,15 +446,12 @@ enum QREncoder {
 
         for mask in 0..<8 {
             var candidate: [Bool]
-            if let paddingBasis, let blockInfo, let dataBitModules, let bakedOverlay {
+            if let paddingPlans, let blockInfo {
                 let solvedData = solvePaddingForMask(
                     baseDataBytes: dataBytes,
                     mask: mask,
-                    size: size,
-                    overlay: bakedOverlay,
                     blockInfo: blockInfo,
-                    dataBitModules: dataBitModules,
-                    paddingBasis: paddingBasis
+                    paddingPlans: paddingPlans
                 )
                 let solvedCodewords = addEccAndInterleave(data: solvedData, version: version, ecl: effectiveEcl)
                 candidate = functionModules
@@ -485,6 +498,114 @@ enum QREncoder {
             modules: bestModules,
             roles: roles
         )
+    }
+
+    struct BakedEncodeResult: Sendable {
+        let matrix: QRMatrix
+        let overlay: QRBakedModuleOverlay?
+        let rsBudget: QRReedSolomonBudget
+    }
+
+    /// Automatically selects the best `(version, errorCorrection, mask, GF(2) padding)` for a baked-in logo.
+    /// Evaluates H/Q/M/L at `minVersion` (default 6, which has no center alignment pattern); when headroom
+    /// is tight (`> 78%` utilization) or undecodable, steps up to open-center higher versions (v14, then v20)
+    /// so large 50–75% baked logos gain abundant Block-0 padding bits and spare RS margin.
+    /// Mirrors `encodeForBakedLogo` in `docs/qr-engine.js` 1:1.
+    static func encodeForBakedLogo(
+        text: String,
+        minVersion: Int = 6,
+        tightUtilizationThreshold: Double = 0.78,
+        bakedOverlayForMatrix: @escaping (QRMatrix) -> QRBakedModuleOverlay?
+    ) throws -> BakedEncodeResult {
+        struct Candidate {
+            let matrix: QRMatrix
+            let overlay: QRBakedModuleOverlay?
+            let budget: QRReedSolomonBudget
+            let spare: Int
+            let spareRatio: Double
+            let eclOrder: Int
+        }
+
+        func rankBetter(_ cand: Candidate, than best: Candidate?) -> Bool {
+            guard let best else { return true }
+            if cand.budget.isDecodable != best.budget.isDecodable {
+                return cand.budget.isDecodable
+            }
+            if cand.spareRatio > best.spareRatio + 1e-9 { return true }
+            if abs(cand.spareRatio - best.spareRatio) <= 1e-9 {
+                if cand.spare != best.spare { return cand.spare > best.spare }
+                if cand.budget.totalCorruptedCodewords != best.budget.totalCorruptedCodewords {
+                    return cand.budget.totalCorruptedCodewords < best.budget.totalCorruptedCodewords
+                }
+                return cand.eclOrder > best.eclOrder
+            }
+            return false
+        }
+
+        var overlayCache = [Int: QRBakedModuleOverlay?]()
+        func cachedOverlay(_ preview: QRMatrix) -> QRBakedModuleOverlay? {
+            if let cached = overlayCache[preview.size] {
+                return cached
+            }
+            let ov = bakedOverlayForMatrix(preview)
+            overlayCache[preview.size] = ov
+            return ov
+        }
+
+        func evaluateAtMinVersion(_ targetMinVersion: Int) -> Candidate? {
+            let ecls: [QRErrorCorrectionLevel] = [.high, .quartile, .medium, .low]
+            var best: Candidate?
+            for (idx, ecl) in ecls.enumerated() {
+                var usedOverlay: QRBakedModuleOverlay?
+                guard let matrix = try? encode(
+                    text: text,
+                    errorCorrection: ecl,
+                    minVersion: targetMinVersion,
+                    bakedOverlayForMatrix: { preview in
+                        let ov = cachedOverlay(preview)
+                        usedOverlay = ov
+                        return ov
+                    }
+                ) else {
+                    continue
+                }
+                let budget = evaluateReedSolomonBudget(matrix: matrix, overlay: usedOverlay)
+                let spare = budget.maxCorrectablePerBlock - budget.maxBlockErrors
+                let avgBlockLen = Double(budget.totalCodewords) / Double(max(budget.numBlocks, 1))
+                let spareRatio = Double(spare) / max(avgBlockLen, 1.0)
+                let cand = Candidate(
+                    matrix: matrix,
+                    overlay: usedOverlay,
+                    budget: budget,
+                    spare: spare,
+                    spareRatio: spareRatio,
+                    eclOrder: ecls.count - idx
+                )
+                if rankBetter(cand, than: best) {
+                    best = cand
+                }
+            }
+            return best
+        }
+
+        guard var best = evaluateAtMinVersion(minVersion) else {
+            // Re-throw underlying emptyPayload / dataTooLong error cleanly
+            _ = try encode(text: text, errorCorrection: .low, minVersion: minVersion)
+            throw QREncoderError.dataTooLong
+        }
+
+        for stepVersion in [14, 20] {
+            if best.budget.isDecodable && best.budget.utilization <= tightUtilizationThreshold {
+                break
+            }
+            let nextMin = max(stepVersion, best.matrix.version + 1)
+            if nextMin > 40 { break }
+            if let stepped = evaluateAtMinVersion(nextMin), rankBetter(stepped, than: best) {
+                best = stepped
+            }
+        }
+
+        return BakedEncodeResult(matrix: best.matrix, overlay: best.overlay, rsBudget: best.budget)
     }
 
     static func evaluateReedSolomonBudget(
@@ -946,9 +1067,18 @@ enum QREncoder {
         let vec: [UInt8]
     }
 
-    private struct PaddingBasis {
-        let blockBaseCW: [[UInt8]]
-        let blockFreeVars: [[FreePaddingVar]]
+    private struct PrecomputedEq {
+        let x: Int
+        let y: Int
+        let baseRhs: Int
+        let coeffRow: [UInt32]
+    }
+
+    private struct BlockPaddingPlan {
+        let freeVars: [FreePaddingVar]
+        let numFree: Int
+        let numWords: Int
+        let cwTargets: [(cw: Int, eqs: [PrecomputedEq])]
     }
 
     private static func buildInterleavedCodewordBlockMap(
@@ -1009,16 +1139,41 @@ enum QREncoder {
         row[bit >> 5] |= (1 << UInt32(bit & 31))
     }
 
-    private static func precomputePaddingBasis(
+    private static func reedSolomonUnitRemainder(
+        datLen: Int,
+        lb: Int,
+        bitMask: UInt8,
+        divisor: [UInt8]
+    ) -> [UInt8] {
+        var result = [UInt8](repeating: 0, count: divisor.count)
+        let divCount = divisor.count
+        for idx in lb..<datLen {
+            let byte: UInt8 = idx == lb ? bitMask : 0
+            let factor = byte ^ result[0]
+            for i in 0..<(divCount - 1) {
+                result[i] = result[i + 1]
+            }
+            result[divCount - 1] = 0
+            if factor != 0 {
+                for i in 0..<divCount {
+                    result[i] ^= reedSolomonMultiply(divisor[i], factor)
+                }
+            }
+        }
+        return result
+    }
+
+    private static func precomputePaddingPlans(
         dataBytes: [UInt8],
         usedDataBytes: Int,
-        blockInfo: InterleavedCodewordBlockMap
-    ) -> PaddingBasis? {
+        size: Int,
+        overlay: QRBakedModuleOverlay,
+        blockInfo: InterleavedCodewordBlockMap,
+        dataBitModules: [Int]
+    ) -> [BlockPaddingPlan?]? {
         let rsDivisor = reedSolomonComputeDivisor(degree: blockInfo.blockEccLen)
-        var blockBaseCW = [[UInt8]]()
-        var blockFreeVars = [[FreePaddingVar]]()
-        blockBaseCW.reserveCapacity(blockInfo.numBlocks)
-        blockFreeVars.reserveCapacity(blockInfo.numBlocks)
+        var plans = [BlockPaddingPlan?](repeating: nil, count: blockInfo.numBlocks)
+        var unitEccCache = [Int: [UInt8]]()
         var hasAnyFree = false
 
         for b in 0..<blockInfo.numBlocks {
@@ -1031,56 +1186,46 @@ enum QREncoder {
             baseCW.reserveCapacity(totalBytes)
             baseCW.append(contentsOf: baseDat)
             baseCW.append(contentsOf: baseEcc)
-            blockBaseCW.append(baseCW)
 
             var freeVars = [FreePaddingVar]()
             for lb in 0..<dl {
                 if offset + lb >= usedDataBytes {
                     for bit in 0..<8 {
-                        var unitDat = [UInt8](repeating: 0, count: dl)
-                        unitDat[lb] = UInt8(1 << (7 - bit))
-                        let unitEcc = reedSolomonComputeRemainder(data: unitDat, divisor: rsDivisor)
-                        var vec = [UInt8]()
-                        vec.reserveCapacity(totalBytes)
-                        vec.append(contentsOf: unitDat)
-                        vec.append(contentsOf: unitEcc)
+                        let cacheKey = (dl << 12) | (lb << 3) | bit
+                        let unitEcc: [UInt8]
+                        if let cached = unitEccCache[cacheKey] {
+                            unitEcc = cached
+                        } else {
+                            let computed = reedSolomonUnitRemainder(
+                                datLen: dl,
+                                lb: lb,
+                                bitMask: UInt8(1 << (7 - bit)),
+                                divisor: rsDivisor
+                            )
+                            unitEccCache[cacheKey] = computed
+                            unitEcc = computed
+                        }
+                        var vec = [UInt8](repeating: 0, count: totalBytes)
+                        vec[lb] = UInt8(1 << (7 - bit))
+                        for i in 0..<blockInfo.blockEccLen {
+                            vec[dl + i] = unitEcc[i]
+                        }
                         freeVars.append(FreePaddingVar(localByte: lb, bit: bit, vec: vec))
                     }
                 }
             }
-            if !freeVars.isEmpty {
-                hasAnyFree = true
-            }
-            blockFreeVars.append(freeVars)
-        }
 
-        return hasAnyFree ? PaddingBasis(blockBaseCW: blockBaseCW, blockFreeVars: blockFreeVars) : nil
-    }
-
-    private static func solvePaddingForMask(
-        baseDataBytes: [UInt8],
-        mask: Int,
-        size: Int,
-        overlay: QRBakedModuleOverlay,
-        blockInfo: InterleavedCodewordBlockMap,
-        dataBitModules: [Int],
-        paddingBasis: PaddingBasis
-    ) -> [UInt8] {
-        var solvedData = baseDataBytes
-
-        for b in 0..<blockInfo.numBlocks {
-            let freeVars = paddingBasis.blockFreeVars[b]
             let numFree = freeVars.count
             if numFree == 0 { continue }
+            hasAnyFree = true
 
-            let baseCW = paddingBasis.blockBaseCW[b]
             let numWords = (numFree + 32) >> 5
-            var cwTargets = [(cw: Int, eqs: [[UInt32]])]()
+            var cwTargets = [(cw: Int, eqs: [PrecomputedEq])]()
 
             for cw in 0..<blockInfo.rawCodewords {
                 if blockInfo.cwToBlock[cw] != b { continue }
                 let localByte = blockInfo.cwToLocalByte[cw]
-                var eqs = [[UInt32]]()
+                var eqs = [PrecomputedEq]()
                 let baseBit = cw * 8
                 for k in 0..<8 {
                     let modIdx = dataBitModules[baseBit + k]
@@ -1095,20 +1240,16 @@ enum QREncoder {
 
                     let x = modIdx % size
                     let y = modIdx / size
-                    let unmaskedWant = want ^ (maskInvert(mask, x: x, y: y) ? 1 : 0)
-                    let curVal = Int((baseCW[localByte] >> (7 - k)) & 1)
-                    let rhs = unmaskedWant ^ curVal
-
-                    var row = [UInt32](repeating: 0, count: numWords)
+                    let shift = 7 - k
+                    let curVal = Int((baseCW[localByte] >> shift) & 1)
+                    let baseRhs = want ^ curVal
+                    var coeffRow = [UInt32](repeating: 0, count: numWords)
                     for f in 0..<numFree {
-                        if ((freeVars[f].vec[localByte] >> (7 - k)) & 1) != 0 {
-                            bitsetSet(&row, f)
+                        if ((freeVars[f].vec[localByte] >> shift) & 1) != 0 {
+                            bitsetSet(&coeffRow, f)
                         }
                     }
-                    if rhs != 0 {
-                        bitsetSet(&row, numFree)
-                    }
-                    eqs.append(row)
+                    eqs.append(PrecomputedEq(x: x, y: y, baseRhs: baseRhs, coeffRow: coeffRow))
                 }
                 if !eqs.isEmpty {
                     cwTargets.append((cw: cw, eqs: eqs))
@@ -1120,30 +1261,61 @@ enum QREncoder {
                 if $0.eqs.count != $1.eqs.count { return $0.eqs.count < $1.eqs.count }
                 return $0.cw < $1.cw
             }
+            plans[b] = BlockPaddingPlan(
+                freeVars: freeVars,
+                numFree: numFree,
+                numWords: numWords,
+                cwTargets: cwTargets
+            )
+        }
 
+        return hasAnyFree ? plans : nil
+    }
+
+    private static func solvePaddingForMask(
+        baseDataBytes: [UInt8],
+        mask: Int,
+        blockInfo: InterleavedCodewordBlockMap,
+        paddingPlans: [BlockPaddingPlan?]
+    ) -> [UInt8] {
+        var solvedData = baseDataBytes
+
+        for b in 0..<blockInfo.numBlocks {
+            guard let plan = paddingPlans[b] else { continue }
+            let freeVars = plan.freeVars
+            let numFree = plan.numFree
+            let numWords = plan.numWords
             var basis = [[UInt32]?](repeating: nil, count: numFree)
 
-            for target in cwTargets {
+            for target in plan.cwTargets {
                 var tempPivots = [Int]()
                 var tempRows = [Int: [UInt32]]()
                 var consistent = true
 
                 for eq in target.eqs {
-                    var r = eq
-                    for p in 0..<numFree {
-                        if !bitsetGet(r, p) { continue }
-                        if let bRow = basis[p] ?? tempRows[p] {
-                            for w in 0..<numWords {
-                                r[w] ^= bRow[w]
+                    var r = eq.coeffRow
+                    let rhs = eq.baseRhs ^ (maskInvert(mask, x: eq.x, y: eq.y) ? 1 : 0)
+                    if rhs != 0 {
+                        bitsetSet(&r, numFree)
+                    }
+
+                    var pivot = -1
+                    for w in 0..<numWords {
+                        while true {
+                            let word = r[w]
+                            if word == 0 { break }
+                            let p = (w << 5) + word.trailingZeroBitCount
+                            if p >= numFree { break }
+                            if let bRow = basis[p] ?? tempRows[p] {
+                                for k in w..<numWords {
+                                    r[k] ^= bRow[k]
+                                }
+                            } else {
+                                pivot = p
+                                break
                             }
                         }
-                    }
-                    var pivot = -1
-                    for p in 0..<numFree {
-                        if bitsetGet(r, p) {
-                            pivot = p
-                            break
-                        }
+                        if pivot != -1 { break }
                     }
                     if pivot == -1 {
                         if bitsetGet(r, numFree) {
@@ -1167,10 +1339,22 @@ enum QREncoder {
             for p in stride(from: numFree - 1, through: 0, by: -1) {
                 guard let row = basis[p] else { continue }
                 var val = bitsetGet(row, numFree)
-                if p + 1 < numFree {
-                    for j in (p + 1)..<numFree {
-                        if sol[j] && bitsetGet(row, j) {
-                            val.toggle()
+                let startBit = p + 1
+                if startBit < numFree {
+                    let startWord = startBit >> 5
+                    for w in startWord..<numWords {
+                        var word = row[w]
+                        if w == startWord {
+                            let skip = startBit & 31
+                            if skip > 0 {
+                                word &= (~UInt32(0)) << UInt32(skip)
+                            }
+                        }
+                        while word != 0 {
+                            let j = (w << 5) + word.trailingZeroBitCount
+                            if j >= numFree { break }
+                            if sol[j] { val.toggle() }
+                            word &= word &- 1
                         }
                     }
                 }

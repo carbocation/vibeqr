@@ -317,7 +317,7 @@ struct QRStyleConfiguration: Equatable, Sendable {
     }
 
     var effectiveBadgeFraction: Double {
-        let maxFrac = isBakedIntoModules ? 0.50 : 0.26
+        let maxFrac = isBakedIntoModules ? 0.75 : 0.26
         return hasActiveBadge ? min(max(badgeScale, 0.14), maxFrac) : 0
     }
 

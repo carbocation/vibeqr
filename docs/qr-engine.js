@@ -456,11 +456,27 @@ function bitsetSet(row, bit) {
   row[bit >>> 5] |= 1 << (bit & 31);
 }
 
-function precomputePaddingBasis(dataBytes, usedDataBytes, blockInfo) {
-  const { numBlocks, blockEccLen, blockDataLens, blockDataOffsets } = blockInfo;
+function rsComputeUnitRemainder(datLen, lb, bitMask, divisor) {
+  const result = new Uint8Array(divisor.length);
+  for (let idx = lb; idx < datLen; idx++) {
+    const byte = idx === lb ? bitMask : 0;
+    const factor = byte ^ result[0];
+    result.copyWithin(0, 1);
+    result[result.length - 1] = 0;
+    if (factor !== 0) {
+      for (let i = 0; i < divisor.length; i++) {
+        result[i] ^= rsMultiply(divisor[i], factor);
+      }
+    }
+  }
+  return result;
+}
+
+function precomputePaddingBasis(dataBytes, usedDataBytes, size, overlay, blockInfo, dataBitModules) {
+  const { numBlocks, blockEccLen, rawCodewords, blockDataLens, blockDataOffsets, cwToBlock, cwToLocalByte } = blockInfo;
   const rsDivisor = rsComputeDivisor(blockEccLen);
-  const blockBaseCW = new Array(numBlocks);
-  const blockFreeVars = new Array(numBlocks);
+  const blockPlans = new Array(numBlocks);
+  const unitEccCache = new Map();
   let hasAnyFree = false;
 
   for (let b = 0; b < numBlocks; b++) {
@@ -472,15 +488,17 @@ function precomputePaddingBasis(dataBytes, usedDataBytes, blockInfo) {
     const baseCW = new Uint8Array(totalBytes);
     baseCW.set(baseDat, 0);
     baseCW.set(baseEcc, dl);
-    blockBaseCW[b] = baseCW;
 
     const freeVars = [];
     for (let lb = 0; lb < dl; lb++) {
       if (offset + lb >= usedDataBytes) {
         for (let bit = 0; bit < 8; bit++) {
-          const unitDat = new Uint8Array(dl);
-          unitDat[lb] = 1 << (7 - bit);
-          const unitEcc = rsComputeRemainder(unitDat, rsDivisor);
+          const cacheKey = (dl << 12) | (lb << 3) | bit;
+          let unitEcc = unitEccCache.get(cacheKey);
+          if (!unitEcc) {
+            unitEcc = rsComputeUnitRemainder(dl, lb, 1 << (7 - bit), rsDivisor);
+            unitEccCache.set(cacheKey, unitEcc);
+          }
           const vec = new Uint8Array(totalBytes);
           vec[lb] = 1 << (7 - bit);
           vec.set(unitEcc, dl);
@@ -488,32 +506,14 @@ function precomputePaddingBasis(dataBytes, usedDataBytes, blockInfo) {
         }
       }
     }
-    if (freeVars.length > 0) hasAnyFree = true;
-    blockFreeVars[b] = freeVars;
-  }
 
-  return hasAnyFree ? { blockBaseCW, blockFreeVars } : null;
-}
-
-function solvePaddingForMask(
-  baseDataBytes,
-  mask,
-  size,
-  overlay,
-  blockInfo,
-  dataBitModules,
-  paddingBasis
-) {
-  const { numBlocks, rawCodewords, blockDataOffsets, cwToBlock, cwToLocalByte } = blockInfo;
-  const { blockBaseCW, blockFreeVars } = paddingBasis;
-  const solvedData = baseDataBytes.slice();
-
-  for (let b = 0; b < numBlocks; b++) {
-    const freeVars = blockFreeVars[b];
     const numFree = freeVars.length;
-    if (numFree === 0) continue;
+    if (numFree === 0) {
+      blockPlans[b] = null;
+      continue;
+    }
 
-    const baseCW = blockBaseCW[b];
+    hasAnyFree = true;
     const numWords = (numFree + 32) >>> 5;
     const cwTargets = [];
 
@@ -531,29 +531,42 @@ function solvePaddingForMask(
 
         const x = modIdx % size;
         const y = Math.floor(modIdx / size);
-        const unmaskedWant = want ^ (maskInvert(mask, x, y) ? 1 : 0);
         const curVal = (baseCW[localByte] >>> (7 - k)) & 1;
-        const rhs = unmaskedWant ^ curVal;
-
-        const row = new Uint32Array(numWords);
+        const baseRhs = want ^ curVal;
+        const coeffRow = new Uint32Array(numWords);
+        const shift = 7 - k;
         for (let f = 0; f < numFree; f++) {
-          if ((freeVars[f].vec[localByte] >>> (7 - k)) & 1) {
-            bitsetSet(row, f);
+          if ((freeVars[f].vec[localByte] >>> shift) & 1) {
+            bitsetSet(coeffRow, f);
           }
         }
-        if (rhs !== 0) {
-          bitsetSet(row, numFree);
-        }
-        eqs.push(row);
+        eqs.push({ x, y, baseRhs, coeffRow });
       }
       if (eqs.length > 0) {
         cwTargets.push({ cw, eqs });
       }
     }
 
-    if (cwTargets.length === 0) continue;
-    cwTargets.sort((a, c) => a.eqs.length - c.eqs.length || a.cw - c.cw);
+    if (cwTargets.length === 0) {
+      blockPlans[b] = null;
+      continue;
+    }
 
+    cwTargets.sort((a, c) => a.eqs.length - c.eqs.length || a.cw - c.cw);
+    blockPlans[b] = { freeVars, numFree, numWords, cwTargets };
+  }
+
+  return hasAnyFree ? blockPlans : null;
+}
+
+function solvePaddingForMask(baseDataBytes, mask, blockInfo, paddingPlans) {
+  const { numBlocks, blockDataOffsets } = blockInfo;
+  const solvedData = baseDataBytes.slice();
+
+  for (let b = 0; b < numBlocks; b++) {
+    const plan = paddingPlans[b];
+    if (!plan) continue;
+    const { freeVars, numFree, numWords, cwTargets } = plan;
     const basis = new Array(numFree).fill(null);
 
     for (const target of cwTargets) {
@@ -562,20 +575,27 @@ function solvePaddingForMask(
       let consistent = true;
 
       for (let e = 0; e < target.eqs.length; e++) {
-        const r = target.eqs[e].slice();
-        for (let p = 0; p < numFree; p++) {
-          if (!bitsetGet(r, p)) continue;
-          const bRow = basis[p] || tempRows.get(p);
-          if (bRow) {
-            for (let w = 0; w < numWords; w++) r[w] ^= bRow[w];
-          }
-        }
+        const eq = target.eqs[e];
+        const r = eq.coeffRow.slice();
+        const rhs = eq.baseRhs ^ (maskInvert(mask, eq.x, eq.y) ? 1 : 0);
+        if (rhs !== 0) bitsetSet(r, numFree);
+
         let pivot = -1;
-        for (let p = 0; p < numFree; p++) {
-          if (bitsetGet(r, p)) {
-            pivot = p;
-            break;
+        for (let w = 0; w < numWords; w++) {
+          while (true) {
+            const word = r[w];
+            if (word === 0) break;
+            const p = (w << 5) + (31 - Math.clz32(word & -word));
+            if (p >= numFree) break;
+            const bRow = basis[p] || tempRows.get(p);
+            if (bRow) {
+              for (let k = w; k < numWords; k++) r[k] ^= bRow[k];
+            } else {
+              pivot = p;
+              break;
+            }
           }
+          if (pivot !== -1) break;
         }
         if (pivot === -1) {
           if (bitsetGet(r, numFree)) {
@@ -600,9 +620,18 @@ function solvePaddingForMask(
       const row = basis[p];
       if (!row) continue;
       let val = bitsetGet(row, numFree) ? 1 : 0;
-      for (let j = p + 1; j < numFree; j++) {
-        if (sol[j] && bitsetGet(row, j)) {
-          val ^= 1;
+      const startWord = (p + 1) >>> 5;
+      for (let w = startWord; w < numWords; w++) {
+        let word = row[w];
+        if (w === startWord) {
+          const skip = (p + 1) & 31;
+          if (skip > 0) word &= (~0 << skip) >>> 0;
+        }
+        while (word !== 0) {
+          const j = (w << 5) + (31 - Math.clz32(word & -word));
+          if (j >= numFree) break;
+          if (sol[j]) val ^= 1;
+          word &= word - 1;
         }
       }
       sol[p] = val;
@@ -779,7 +808,7 @@ function penaltyScore(modules, size) {
   return result;
 }
 
-export function centerCutout(size, badgeFraction, aspectRatio = 1.0) {
+export function centerCutout(size, badgeFraction, aspectRatio = 1.0, { allowFinderCorners = false } = {}) {
   if (!badgeFraction || badgeFraction <= 0) return null;
   const clampedAspect = Math.min(
     Math.max(Number.isFinite(aspectRatio) && aspectRatio > 0 ? aspectRatio : 1.0, 0.35),
@@ -794,12 +823,14 @@ export function centerCutout(size, badgeFraction, aspectRatio = 1.0) {
   const strictMaxSpan = Math.max(0, size - 18);
   const relaxedMaxSpan = Math.max(0, size - 14);
 
-  let maxW = strictMaxSpan;
-  let maxH = strictMaxSpan;
-  if (clampedAspect > 1.05) {
-    maxW = relaxedMaxSpan;
-  } else if (clampedAspect < 0.95) {
-    maxH = relaxedMaxSpan;
+  let maxW = allowFinderCorners ? relaxedMaxSpan : strictMaxSpan;
+  let maxH = allowFinderCorners ? relaxedMaxSpan : strictMaxSpan;
+  if (!allowFinderCorners) {
+    if (clampedAspect > 1.05) {
+      maxW = relaxedMaxSpan;
+    } else if (clampedAspect < 0.95) {
+      maxH = relaxedMaxSpan;
+    }
   }
 
   if (maxW > 0 && targetW > maxW) {
@@ -832,9 +863,11 @@ export function centerCutout(size, badgeFraction, aspectRatio = 1.0) {
   const maxY = center + halfH;
 
   if (minX < 7 || maxX > size - 8 || minY < 7 || maxY > size - 8) return null;
-  const clearsVerticalFinders = minY >= 9 && maxY <= size - 9;
-  const clearsHorizontalFinders = minX >= 9 && maxX <= size - 9;
-  if (!clearsVerticalFinders && !clearsHorizontalFinders) return null;
+  if (!allowFinderCorners) {
+    const clearsVerticalFinders = minY >= 9 && maxY <= size - 9;
+    const clearsHorizontalFinders = minX >= 9 && maxX <= size - 9;
+    if (!clearsVerticalFinders && !clearsHorizontalFinders) return null;
+  }
 
   return { minX, maxX, minY, maxY, width: spanW, height: spanH };
 }
@@ -933,7 +966,7 @@ export function encodeQR(
       blockInfo = buildInterleavedCodewordBlockMap(version, effectiveEcl);
       dataBitModules = buildDataBitLayout(size, roles, blockInfo.rawCodewords);
       if (usedDataBytes < dataCapacityBytes) {
-        paddingBasis = precomputePaddingBasis(dataBytes, usedDataBytes, blockInfo);
+        paddingBasis = precomputePaddingBasis(dataBytes, usedDataBytes, size, bakedOverlay, blockInfo, dataBitModules);
       }
     }
   }
@@ -947,15 +980,7 @@ export function encodeQR(
   for (let mask = 0; mask < 8; mask++) {
     let candidate;
     if (paddingBasis && blockInfo && dataBitModules && bakedOverlay) {
-      const solvedData = solvePaddingForMask(
-        dataBytes,
-        mask,
-        size,
-        bakedOverlay,
-        blockInfo,
-        dataBitModules,
-        paddingBasis
-      );
+      const solvedData = solvePaddingForMask(dataBytes, mask, blockInfo, paddingBasis);
       const solvedCodewords = addEccAndInterleave(solvedData, version, effectiveEcl);
       candidate = functionModules.slice();
       drawCodewords(solvedCodewords, size, isFunction, candidate);
@@ -989,6 +1014,97 @@ export function encodeQR(
   }
 
   return makeMatrixObject(version, size, effectiveEcl.id, bestMask, mode, bestModules, roles);
+}
+
+/**
+ * Automatically selects the best (version, errorCorrection, mask, GF(2) padding) for a baked-in logo.
+ * Evaluates H/Q/M/L at the base version (default minVersion 6, which has no center alignment pattern);
+ * when headroom is tight (> 78% RS utilization) or undecodable, steps up to open-center higher versions
+ * (v14, then v20) so large 50–75% baked logos gain abundant Block-0 padding bits and spare RS margin.
+ */
+export function encodeForBakedLogo(
+  text,
+  bakedOverlayForMatrix,
+  { minVersion = 6, tightUtilizationThreshold = 0.78 } = {}
+) {
+  const rankBetter = (cand, best) => {
+    if (!best) return true;
+    if (cand.budget.isDecodable !== best.budget.isDecodable) return cand.budget.isDecodable;
+    if (cand.spareRatio > best.spareRatio + 1e-9) return true;
+    if (Math.abs(cand.spareRatio - best.spareRatio) <= 1e-9) {
+      if (cand.spare !== best.spare) return cand.spare > best.spare;
+      if (cand.budget.totalCorruptedCodewords !== best.budget.totalCorruptedCodewords) {
+        return cand.budget.totalCorruptedCodewords < best.budget.totalCorruptedCodewords;
+      }
+      return cand.eclOrder > best.eclOrder;
+    }
+    return false;
+  };
+
+  const overlayCache = new Map();
+  const cachedOverlay = (preview) => {
+    if (overlayCache.has(preview.size)) return overlayCache.get(preview.size);
+    const ov = bakedOverlayForMatrix(preview);
+    overlayCache.set(preview.size, ov);
+    return ov;
+  };
+
+  const evaluateAtMinVersion = (targetMinVersion) => {
+    let best = null;
+    const eclKeys = ['H', 'Q', 'M', 'L'];
+    for (let idx = 0; idx < eclKeys.length; idx++) {
+      const eclKey = eclKeys[idx];
+      let usedOverlay = null;
+      let matrix;
+      try {
+        matrix = encodeQR(text, eclKey, {
+          minVersion: targetMinVersion,
+          bakedOverlayForMatrix: (preview) => {
+            usedOverlay = cachedOverlay(preview);
+            return usedOverlay;
+          },
+        });
+      } catch {
+        continue;
+      }
+      const budget = evaluateReedSolomonBudget(matrix, usedOverlay);
+      const spare = budget.maxCorrectablePerBlock - budget.maxBlockErrors;
+      const avgBlockLen = budget.totalCodewords / Math.max(budget.numBlocks, 1);
+      const spareRatio = spare / Math.max(avgBlockLen, 1);
+      const cand = {
+        matrix,
+        overlay: usedOverlay,
+        budget,
+        spare,
+        spareRatio,
+        eclOrder: eclKeys.length - idx,
+      };
+      if (rankBetter(cand, best)) {
+        best = cand;
+      }
+    }
+    return best;
+  };
+
+  let best = evaluateAtMinVersion(minVersion);
+  if (!best) {
+    // Re-throw the underlying capacity/empty error cleanly
+    encodeQR(text, 'L', { minVersion });
+  }
+
+  for (const stepVersion of [14, 20]) {
+    if (best.budget.isDecodable && best.budget.utilization <= tightUtilizationThreshold) {
+      break;
+    }
+    const nextMin = Math.max(stepVersion, best.matrix.version + 1);
+    if (nextMin > 40) break;
+    const stepped = evaluateAtMinVersion(nextMin);
+    if (stepped && rankBetter(stepped, best)) {
+      best = stepped;
+    }
+  }
+
+  return { matrix: best.matrix, overlay: best.overlay, rsBudget: best.budget };
 }
 
 function makeMatrixObject(version, size, errorCorrection, mask, mode, modules, roles) {

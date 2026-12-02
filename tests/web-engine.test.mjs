@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  encodeForBakedLogo,
   encodeQR,
   evaluateReedSolomonBudget,
   ModuleRole,
@@ -447,4 +448,56 @@ test('solves unused GF(2) padding bits to eliminate Reed-Solomon errors under ba
   const fullBudget = evaluateReedSolomonBudget(solvedFull, fullOverlay);
   assert.equal(solvedFull.version, 6);
   assert.equal(fullBudget.isDecodable, true);
+});
+
+test('auto-selects EC/version and relaxed bounds for 55–75% baked-in logos while protecting all function roles', () => {
+  const payload = 'https://github.com/carbocation/vibeqr';
+
+  // Relaxed baked cutout expands up to size - 14 (27x27 on v6) while default plate cutout stays at size - 18 (23x23)
+  const v6Strict = centerCutout(41, 0.70, 1.0);
+  const v6Relaxed = centerCutout(41, 0.70, 1.0, { allowFinderCorners: true });
+  assert.equal(v6Strict.width, 23);
+  assert.equal(v6Relaxed.width, 27);
+  assert.equal(v6Relaxed.minX, 7);
+  assert.equal(v6Relaxed.maxX, 33);
+
+  // Even an all-ones mask on the relaxed 27x27 v6 cutout must never touch finder/separator/format/timing/alignment
+  const v6 = encodeQR(payload, 'H', { minVersion: 6 });
+  const v6AllOnes = new Uint8Array(v6Relaxed.width * v6Relaxed.height).fill(1);
+  const v6Ov = buildBakedOverlayFromMask(v6, v6Relaxed, v6AllOnes);
+  for (let y = 0; y < v6.size; y++) {
+    for (let x = 0; x < v6.size; x++) {
+      if (v6.role(x, y) !== ModuleRole.DATA) {
+        const idx = y * v6.size + x;
+        assert.equal(v6Ov.bakedDark.has(idx), false, `protected (${x},${y}) must not be in bakedDark`);
+        assert.equal(v6Ov.cleared.has(idx), false, `protected (${x},${y}) must not be in cleared`);
+      }
+    }
+  }
+
+  // Moderate 30% logo stays on chunky v6 EC H
+  const style30 = {
+    errorCorrection: 'H',
+    badgeKind: 'shape',
+    badgeBuiltInShape: 'heart',
+    badgeRenderStyle: 'bakedIn',
+    badgeScale: 0.30,
+    badgeInvert: false,
+  };
+  const res30 = encodeForBakedLogo(payload, (p) => bakedOverlayForStyle(p, style30), { minVersion: 6 });
+  assert.equal(res30.matrix.version, 6);
+  assert.equal(res30.matrix.errorCorrection, 'H');
+  assert.equal(res30.rsBudget.isDecodable, true);
+
+  // Large 65% and 75% baked Heart auto-step up to open-center v14 EC L with healthy RS headroom
+  for (const scale of [0.65, 0.75]) {
+    const bigStyle = { ...style30, badgeScale: scale };
+    const res = encodeForBakedLogo(payload, (p) => bakedOverlayForStyle(p, bigStyle), { minVersion: 6 });
+    assert.ok(res.matrix.version >= 14, `expected v14+ step-up at ${scale * 100}%`);
+    assert.equal(res.rsBudget.isDecodable, true, `${scale * 100}% baked Heart must be RS-decodable`);
+    assert.ok(
+      res.rsBudget.maxCorrectablePerBlock - res.rsBudget.maxBlockErrors >= 4,
+      `expected >= 4 spare codewords/block at ${scale * 100}%, got ${res.rsBudget.maxBlockErrors}/${res.rsBudget.maxCorrectablePerBlock}`
+    );
+  }
 });

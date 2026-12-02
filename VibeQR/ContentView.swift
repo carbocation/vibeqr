@@ -246,21 +246,27 @@ struct ContentView: View {
 
         do {
             let currentStyle = style
-            var computedOverlay: QRBakedModuleOverlay?
-            let encoded = try QREncoder.encode(
-                text: payload,
-                errorCorrection: currentStyle.effectiveErrorCorrection,
-                minVersion: currentStyle.effectiveMinVersion,
-                bakedOverlayForMatrix: currentStyle.isBakedIntoModules
-                    ? { previewMatrix in
-                        let overlay = QRBadgeProcessor.bakedOverlay(matrix: previewMatrix, style: currentStyle)
-                        computedOverlay = overlay
-                        return overlay
-                    }
-                    : nil
-            )
+            let encoded: QRMatrix
+            let budget: QRReedSolomonBudget?
+            if currentStyle.isBakedIntoModules {
+                let result = try QREncoder.encodeForBakedLogo(
+                    text: payload,
+                    minVersion: currentStyle.effectiveMinVersion
+                ) { previewMatrix in
+                    QRBadgeProcessor.bakedOverlay(matrix: previewMatrix, style: currentStyle)
+                }
+                encoded = result.matrix
+                budget = result.rsBudget
+            } else {
+                encoded = try QREncoder.encode(
+                    text: payload,
+                    errorCorrection: currentStyle.effectiveErrorCorrection,
+                    minVersion: currentStyle.effectiveMinVersion
+                )
+                budget = nil
+            }
             matrix = encoded
-            rsBudget = computedOverlay.map { QREncoder.evaluateReedSolomonBudget(matrix: encoded, overlay: $0) }
+            rsBudget = budget
             encodeError = nil
             verificationState = .checking
 

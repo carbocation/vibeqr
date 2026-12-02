@@ -1,4 +1,4 @@
-import { encodeQR, evaluateReedSolomonBudget } from './qr-engine.js';
+import { encodeForBakedLogo, encodeQR } from './qr-engine.js';
 import { buildPayload, suggestedFileStem } from './qr-payload.js';
 import {
   BUILT_IN_SHAPES,
@@ -100,18 +100,21 @@ function setExportEnabled(enabled) {
 
 function updateECLAndBadgeControls() {
   const locked = hasActiveBadge(state.style);
+  const baked = isBakedIntoModules(state.style);
+  const displayEcl = baked && state.matrix ? state.matrix.errorCorrection : locked ? 'H' : state.style.errorCorrection;
   el('ecl-group').querySelectorAll('.seg-btn').forEach((btn) => {
     btn.disabled = locked;
-    btn.classList.toggle('active', btn.dataset.ecl === (locked ? 'H' : state.style.errorCorrection));
+    btn.classList.toggle('active', btn.dataset.ecl === displayEcl);
   });
-  el('ecl-hint').textContent = locked
-    ? 'Automatically set to High (30%) while a center badge is active.'
-    : 'Higher levels survive damage or logos better at the cost of denser dots.';
+  el('ecl-hint').textContent = baked
+    ? 'Automatically optimized (version, EC level, mask & GF(2) padding) for your baked logo size.'
+    : locked
+      ? 'Automatically set to High (30%) while a center badge is active.'
+      : 'Higher levels survive damage or logos better at the cost of denser dots.';
 
-  const baked = isBakedIntoModules(state.style);
   el('plate-shape-row').classList.toggle('hidden', baked);
   const scaleInput = el('badge-scale');
-  scaleInput.max = baked ? '50' : '26';
+  scaleInput.max = baked ? '75' : '26';
   if (!baked && Number(scaleInput.value) > 26) {
     scaleInput.value = '26';
     state.style.badgeScale = 0.26;
@@ -120,7 +123,7 @@ function updateECLAndBadgeControls() {
   updateRangeProgress(scaleInput);
 
   el('badge-geometry-hint').textContent = baked
-    ? 'Bakes your two-tone logo into the QR module grid with a 1-module halo, GF(2) padding-bit solving, logo-aware mask optimization, and live Reed-Solomon headroom checks.'
+    ? 'Bakes your two-tone logo into the QR module grid using auto-selected EC/version density, GF(2) padding solving, and live Reed-Solomon headroom checks.'
     : "Preserves your logo's aspect ratio within the same error-correction area budget and upgrades error correction to High (30%).";
 
   el('logo-style-controls').classList.toggle('hidden', !state.style.badgeImageDataUrl);
@@ -218,22 +221,26 @@ function regenerate() {
   }
 
   try {
-    const ecl = effectiveErrorCorrection(state.style);
     const minVersion = effectiveMinVersion(state.style);
-    let computedOverlay = null;
-    const matrix = encodeQR(payload, ecl, {
-      minVersion,
-      bakedOverlayForMatrix: isBakedIntoModules(state.style)
-        ? (previewMatrix) => {
-            computedOverlay = bakedOverlayForStyle(previewMatrix, state.style, {
-              badgeImageElement: state.badgeImageElement,
-            });
-            return computedOverlay;
-          }
-        : null,
-    });
-    const rsBudget = computedOverlay ? evaluateReedSolomonBudget(matrix, computedOverlay) : null;
+    let matrix;
+    let rsBudget = null;
+    if (isBakedIntoModules(state.style)) {
+      const result = encodeForBakedLogo(
+        payload,
+        (previewMatrix) =>
+          bakedOverlayForStyle(previewMatrix, state.style, {
+            badgeImageElement: state.badgeImageElement,
+          }),
+        { minVersion }
+      );
+      matrix = result.matrix;
+      rsBudget = result.rsBudget;
+    } else {
+      const ecl = effectiveErrorCorrection(state.style);
+      matrix = encodeQR(payload, ecl, { minVersion });
+    }
     state.matrix = matrix;
+    updateECLAndBadgeControls();
     const svg = renderSVG(matrix, state.style, state.exportSize, {
       badgeImageElement: state.badgeImageElement,
     });

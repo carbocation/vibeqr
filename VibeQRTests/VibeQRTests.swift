@@ -368,6 +368,58 @@ final class VibeQRTests: XCTestCase {
         XCTAssertEqual(stateRaw, .verified, "Raw GF(2)-solved QR matrix must decode to exact original payload")
     }
 
+    @MainActor
+    func testAutoBakedEncodingSupportsUpTo75PercentWithVisionDecode() async throws {
+        let payload = "https://github.com/carbocation/vibeqr"
+
+        // Relaxed bounds expand v6 from 23x23 to 27x27 while keeping all protected roles untouched
+        let v6 = try QREncoder.encode(text: payload, errorCorrection: .high, minVersion: 6)
+        let strict = try XCTUnwrap(v6.centerCutout(badgeFraction: 0.70, aspectRatio: 1.0))
+        let relaxed = try XCTUnwrap(v6.centerCutout(badgeFraction: 0.70, aspectRatio: 1.0, allowFinderCorners: true))
+        XCTAssertEqual(strict.width, 23)
+        XCTAssertEqual(relaxed.width, 27)
+
+        let allOnes = [Bool](repeating: true, count: relaxed.width * relaxed.height)
+        let overlay = QRBadgeProcessor.buildBakedOverlay(matrix: v6, cutout: relaxed, logoMask: allOnes)
+        for y in 0..<v6.size {
+            for x in 0..<v6.size where v6.role(x: x, y: y) != .data {
+                let idx = y * v6.size + x
+                XCTAssertFalse(overlay.bakedDark.contains(idx))
+                XCTAssertFalse(overlay.cleared.contains(idx))
+            }
+        }
+
+        // Moderate 30% logo stays on v6 EC H
+        var style30 = QRStyleConfiguration()
+        style30.badgeKind = .shape
+        style30.badgeBuiltInShape = .heart
+        style30.badgeRenderStyle = .bakedIn
+        style30.badgeScale = 0.30
+        let res30 = try QREncoder.encodeForBakedLogo(text: payload, minVersion: 6) { preview in
+            QRBadgeProcessor.bakedOverlay(matrix: preview, style: style30)
+        }
+        XCTAssertEqual(res30.matrix.version, 6)
+        XCTAssertEqual(res30.matrix.errorCorrection, .high)
+        XCTAssertTrue(res30.rsBudget.isDecodable)
+
+        // Large 65% and 75% baked Heart auto-upgrade to v14+ and decode via Vision
+        for scale in [0.65, 0.75] {
+            var bigStyle = style30
+            bigStyle.badgeScale = scale
+            let res = try QREncoder.encodeForBakedLogo(text: payload, minVersion: 6) { preview in
+                QRBadgeProcessor.bakedOverlay(matrix: preview, style: bigStyle)
+            }
+            XCTAssertGreaterThanOrEqual(res.matrix.version, 14)
+            XCTAssertTrue(res.rsBudget.isDecodable)
+            let state = await QRScanVerifier.verify(
+                matrix: res.matrix,
+                style: bigStyle,
+                expectedPayload: payload
+            )
+            XCTAssertEqual(state, .verified, "\(Int(scale * 100))% baked Heart must decode via Vision")
+        }
+    }
+
     // MARK: - Payload Builders
 
     func testWiFiPayloadEscaping() {

@@ -108,7 +108,11 @@ struct InspectorPanelView: View {
                 .pickerStyle(.segmented)
                 .disabled(style.hasActiveBadge)
 
-                if style.hasActiveBadge {
+                if style.isBakedIntoModules {
+                    Text("Automatically optimized (version, EC level, mask & GF(2) padding) for your baked logo size.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if style.hasActiveBadge {
                     Text("Automatically set to High (30%) while a center badge is active.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -495,7 +499,7 @@ struct InspectorPanelView: View {
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
-                        Slider(value: $style.badgeScale, in: 0.14...(style.isBakedIntoModules ? 0.50 : 0.26))
+                        Slider(value: $style.badgeScale, in: 0.14...(style.isBakedIntoModules ? 0.75 : 0.26))
                     }
                     .onChange(of: style.isBakedIntoModules) { _, isBaked in
                         if !isBaked && style.badgeScale > 0.26 {
@@ -505,7 +509,7 @@ struct InspectorPanelView: View {
 
                     Text(
                         style.isBakedIntoModules
-                            ? "Bakes your two-tone logo into the QR module grid with a 1-module halo, GF(2) padding-bit solving, logo-aware mask optimization, and live Reed-Solomon headroom checks."
+                            ? "Bakes your two-tone logo into the QR module grid using auto-selected EC/version density, GF(2) padding solving, and live Reed-Solomon headroom checks."
                             : "Preserves your logo's aspect ratio within the same error-correction area budget and upgrades error correction to High (30%)."
                     )
                     .font(.caption)

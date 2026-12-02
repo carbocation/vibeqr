@@ -218,7 +218,7 @@ export function effectiveMinVersion(style) {
 }
 
 export function effectiveBadgeFraction(style) {
-  const maxFrac = isBakedIntoModules(style) ? 0.5 : 0.26;
+  const maxFrac = isBakedIntoModules(style) ? 0.75 : 0.26;
   return hasActiveBadge(style) ? Math.min(Math.max(style.badgeScale, 0.14), maxFrac) : 0;
 }
 
@@ -655,7 +655,8 @@ export function bakedOverlayForStyle(matrix, style, { badgeImageElement = null }
   const cutout = centerCutout(
     matrix.size,
     effectiveBadgeFraction(style),
-    effectiveBadgeAspectRatio(style)
+    effectiveBadgeAspectRatio(style),
+    { allowFinderCorners: true }
   );
   if (!cutout) return null;
 
@@ -685,18 +686,14 @@ export function renderSVG(matrix, style, pixelSize = 1024, { badgeImageElement =
 
   let bakedOverlay = null;
   let plateCutout = null;
-  const cutout = centerCutout(
-    matrix.size,
-    effectiveBadgeFraction(style),
-    effectiveBadgeAspectRatio(style)
-  );
-
-  if (cutout) {
-    if (isBakedIntoModules(style)) {
-      bakedOverlay = bakedOverlayForStyle(matrix, style, { badgeImageElement });
-    } else {
-      plateCutout = cutout;
-    }
+  if (isBakedIntoModules(style)) {
+    bakedOverlay = bakedOverlayForStyle(matrix, style, { badgeImageElement });
+  } else {
+    plateCutout = centerCutout(
+      matrix.size,
+      effectiveBadgeFraction(style),
+      effectiveBadgeAspectRatio(style)
+    );
   }
 
   const scaleFactor = pixelSize / metrics.canvasWidth;

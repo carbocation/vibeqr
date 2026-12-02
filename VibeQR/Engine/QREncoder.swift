@@ -111,6 +111,24 @@ struct QRCutoutRect: Equatable, Sendable {
     }
 }
 
+/// Exact per-block Reed-Solomon error-correction budget used by a baked module overlay.
+struct QRReedSolomonBudget: Equatable, Sendable {
+    let numBlocks: Int
+    let maxCorrectablePerBlock: Int
+    let blockErrors: [Int]
+    let maxBlockErrors: Int
+    let totalCorruptedCodewords: Int
+    let totalCodewords: Int
+
+    var utilization: Double {
+        Double(maxBlockErrors) / Double(max(maxCorrectablePerBlock, 1))
+    }
+
+    var isDecodable: Bool {
+        maxBlockErrors <= maxCorrectablePerBlock
+    }
+}
+
 /// Immutable QR code matrix produced by `QREncoder`.
 struct QRMatrix: Equatable, Sendable {
     let version: Int
@@ -284,7 +302,8 @@ enum QREncoder {
         text: String,
         errorCorrection: QRErrorCorrectionLevel = .medium,
         boostEcl: Bool = false,
-        minVersion: Int = 1
+        minVersion: Int = 1,
+        bakedOverlayForMatrix: ((QRMatrix) -> QRBakedModuleOverlay?)? = nil
     ) throws -> QRMatrix {
         guard !text.isEmpty else {
             throw QREncoderError.emptyPayload
@@ -371,7 +390,31 @@ enum QREncoder {
             modules: &baseModules
         )
 
+        var bakedOverlay: QRBakedModuleOverlay?
+        var blockInfo: InterleavedCodewordBlockMap?
+        var dataBitModules: [Int]?
+        if let provider = bakedOverlayForMatrix {
+            let previewMatrix = QRMatrix(
+                version: version,
+                size: size,
+                errorCorrection: effectiveEcl,
+                mask: 0,
+                mode: mode,
+                modules: baseModules,
+                roles: roles
+            )
+            if let overlay = provider(previewMatrix),
+               (!overlay.bakedDark.isEmpty || !overlay.cleared.isEmpty) {
+                bakedOverlay = overlay
+                let info = buildInterleavedCodewordBlockMap(version: version, ecl: effectiveEcl)
+                blockInfo = info
+                dataBitModules = buildDataBitLayout(size: size, roles: roles, rawCodewords: info.rawCodewords)
+            }
+        }
+
         var bestMask = 0
+        var bestMaxBlockErrors = Int.max
+        var bestTotalErrors = Int.max
         var bestPenalty = Int.max
         var bestModules = baseModules
 
@@ -380,7 +423,27 @@ enum QREncoder {
             applyMask(mask, size: size, isFunction: isFunction, modules: &candidate)
             drawFormatBits(ecl: effectiveEcl, mask: mask, size: size, modules: &candidate, isFunction: &isFunction, roles: &roles)
             let penalty = penaltyScore(modules: candidate, size: size)
-            if penalty < bestPenalty {
+
+            if let blockInfo, let dataBitModules, let bakedOverlay {
+                let budget = evaluateCandidateReedSolomonBudget(
+                    modules: candidate,
+                    overlay: bakedOverlay,
+                    blockInfo: blockInfo,
+                    dataBitModules: dataBitModules
+                )
+                if budget.maxBlockErrors < bestMaxBlockErrors
+                    || (budget.maxBlockErrors == bestMaxBlockErrors && budget.totalCorruptedCodewords < bestTotalErrors)
+                    || (budget.maxBlockErrors == bestMaxBlockErrors
+                        && budget.totalCorruptedCodewords == bestTotalErrors
+                        && penalty < bestPenalty)
+                {
+                    bestMaxBlockErrors = budget.maxBlockErrors
+                    bestTotalErrors = budget.totalCorruptedCodewords
+                    bestPenalty = penalty
+                    bestMask = mask
+                    bestModules = candidate
+                }
+            } else if penalty < bestPenalty {
                 bestPenalty = penalty
                 bestMask = mask
                 bestModules = candidate
@@ -395,6 +458,20 @@ enum QREncoder {
             mode: mode,
             modules: bestModules,
             roles: roles
+        )
+    }
+
+    static func evaluateReedSolomonBudget(
+        matrix: QRMatrix,
+        overlay: QRBakedModuleOverlay?
+    ) -> QRReedSolomonBudget {
+        let blockInfo = buildInterleavedCodewordBlockMap(version: matrix.version, ecl: matrix.errorCorrection)
+        let dataBitModules = buildDataBitLayout(size: matrix.size, roles: matrix.roles, rawCodewords: blockInfo.rawCodewords)
+        return evaluateCandidateReedSolomonBudget(
+            modules: matrix.modules,
+            overlay: overlay,
+            blockInfo: blockInfo,
+            dataBitModules: dataBitModules
         )
     }
 
@@ -793,6 +870,20 @@ enum QREncoder {
         }
     }
 
+    private static func maskInvert(_ mask: Int, x: Int, y: Int) -> Bool {
+        switch mask {
+        case 0: return (x + y) % 2 == 0
+        case 1: return y % 2 == 0
+        case 2: return x % 3 == 0
+        case 3: return (x + y) % 3 == 0
+        case 4: return (x / 3 + y / 2) % 2 == 0
+        case 5: return (x * y) % 2 + (x * y) % 3 == 0
+        case 6: return ((x * y) % 2 + (x * y) % 3) % 2 == 0
+        case 7: return ((x + y) % 2 + (x * y) % 3) % 2 == 0
+        default: return false
+        }
+    }
+
     private static func applyMask(
         _ mask: Int,
         size: Int,
@@ -803,23 +894,127 @@ enum QREncoder {
             for x in 0..<size {
                 let idx = y * size + x
                 if isFunction[idx] { continue }
-                let invert: Bool
-                switch mask {
-                case 0: invert = (x + y) % 2 == 0
-                case 1: invert = y % 2 == 0
-                case 2: invert = x % 3 == 0
-                case 3: invert = (x + y) % 3 == 0
-                case 4: invert = (x / 3 + y / 2) % 2 == 0
-                case 5: invert = (x * y) % 2 + (x * y) % 3 == 0
-                case 6: invert = ((x * y) % 2 + (x * y) % 3) % 2 == 0
-                case 7: invert = ((x + y) % 2 + (x * y) % 3) % 2 == 0
-                default: invert = false
-                }
-                if invert {
+                if maskInvert(mask, x: x, y: y) {
                     modules[idx].toggle()
                 }
             }
         }
+    }
+
+    // MARK: - Reed-Solomon Budget Analysis
+
+    private struct InterleavedCodewordBlockMap {
+        let numBlocks: Int
+        let blockEccLen: Int
+        let rawCodewords: Int
+        let maxCorrectablePerBlock: Int
+        let cwToBlock: [Int]
+    }
+
+    private static func buildInterleavedCodewordBlockMap(
+        version: Int,
+        ecl: QRErrorCorrectionLevel
+    ) -> InterleavedCodewordBlockMap {
+        let numBlocks = numErrorCorrectionBlocks[ecl.tableIndex][version - 1]
+        let blockEccLen = eccCodewordsPerBlock[ecl.tableIndex][version - 1]
+        let rawCodewords = numRawDataModules(version: version) / 8
+        let numShortBlocks = numBlocks - (rawCodewords % numBlocks)
+        let shortBlockLen = rawCodewords / numBlocks
+        let maxBlockLen = shortBlockLen + 1
+
+        var cwToBlock = [Int]()
+        cwToBlock.reserveCapacity(rawCodewords)
+        for i in 0..<maxBlockLen {
+            for j in 0..<numBlocks {
+                if i != shortBlockLen - blockEccLen || j >= numShortBlocks {
+                    cwToBlock.append(j)
+                }
+            }
+        }
+
+        return InterleavedCodewordBlockMap(
+            numBlocks: numBlocks,
+            blockEccLen: blockEccLen,
+            rawCodewords: rawCodewords,
+            maxCorrectablePerBlock: blockEccLen / 2,
+            cwToBlock: cwToBlock
+        )
+    }
+
+    private static func buildDataBitLayout(
+        size: Int,
+        roles: [QRModuleRole],
+        rawCodewords: Int
+    ) -> [Int] {
+        let bitCount = rawCodewords * 8
+        var moduleIndices = [Int]()
+        moduleIndices.reserveCapacity(bitCount)
+        var right = size - 1
+        while right >= 1 {
+            if right == 6 {
+                right = 5
+            }
+            for vert in 0..<size {
+                for j in 0..<2 {
+                    let x = right - j
+                    let upward = ((right + 1) & 2) == 0
+                    let y = upward ? (size - 1 - vert) : vert
+                    let idx = y * size + x
+                    if roles[idx] == .data, moduleIndices.count < bitCount {
+                        moduleIndices.append(idx)
+                    }
+                }
+            }
+            right -= 2
+        }
+        return moduleIndices
+    }
+
+    private static func evaluateCandidateReedSolomonBudget(
+        modules: [Bool],
+        overlay: QRBakedModuleOverlay?,
+        blockInfo: InterleavedCodewordBlockMap,
+        dataBitModules: [Int]
+    ) -> QRReedSolomonBudget {
+        var blockErrors = [Int](repeating: 0, count: blockInfo.numBlocks)
+        var totalCorruptedCodewords = 0
+
+        if let overlay, (!overlay.bakedDark.isEmpty || !overlay.cleared.isEmpty) {
+            for cw in 0..<blockInfo.rawCodewords {
+                var corrupted = false
+                let baseBit = cw * 8
+                for b in 0..<8 {
+                    let idx = dataBitModules[baseBit + b]
+                    let orig = modules[idx]
+                    let eff: Bool
+                    if overlay.bakedDark.contains(idx) {
+                        eff = true
+                    } else if overlay.cleared.contains(idx) {
+                        eff = false
+                    } else {
+                        eff = orig
+                    }
+                    if eff != orig {
+                        corrupted = true
+                        break
+                    }
+                }
+                if corrupted {
+                    blockErrors[blockInfo.cwToBlock[cw]] += 1
+                    totalCorruptedCodewords += 1
+                }
+            }
+        }
+
+        let maxBlockErrors = blockErrors.max() ?? 0
+        return QRReedSolomonBudget(
+            numBlocks: blockInfo.numBlocks,
+            maxCorrectablePerBlock: blockInfo.maxCorrectablePerBlock,
+            blockErrors: blockErrors,
+            maxBlockErrors: maxBlockErrors,
+            totalCorruptedCodewords: totalCorruptedCodewords,
+            totalCodewords: blockInfo.rawCodewords
+        )
     }
 
     // MARK: - ISO/IEC 18004 Penalty Scoring

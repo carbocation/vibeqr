@@ -2,6 +2,7 @@ import SwiftUI
 
 struct PreviewStageView: View {
     let matrix: QRMatrix?
+    var rsBudget: QRReedSolomonBudget? = nil
     let encodeError: String?
     let style: QRStyleConfiguration
     let verificationState: QRScanVerificationState
@@ -132,7 +133,8 @@ struct PreviewStageView: View {
                 HStack(spacing: 10) {
                     verificationBadge
 
-                    Text("v\(matrix.version) · \(matrix.size)×\(matrix.size) · EC \(matrix.errorCorrection.shortTitle)")
+                    let rsMeta = rsBudget.map { " · RS \($0.maxBlockErrors)/\($0.maxCorrectablePerBlock)" } ?? ""
+                    Text("v\(matrix.version) · \(matrix.size)×\(matrix.size) · EC \(matrix.errorCorrection.shortTitle)\(rsMeta)")
                         .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
 
@@ -150,7 +152,7 @@ struct PreviewStageView: View {
                         .strokeBorder(.secondary.opacity(0.18))
                 }
 
-                if let warning = style.scannabilityWarnings.first {
+                if let warning = style.scannabilityWarnings(rsBudget: rsBudget).first {
                     Label(warning, systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
                         .foregroundStyle(.orange)

@@ -17,6 +17,7 @@ struct ContentView: View {
     @State private var selectedTab: InspectorTab = .content
 
     @State private var matrix: QRMatrix?
+    @State private var rsBudget: QRReedSolomonBudget?
     @State private var encodeError: String?
     @State private var verificationState: QRScanVerificationState = .idle
     @State private var verificationTask: Task<Void, Never>?
@@ -138,6 +139,7 @@ struct ContentView: View {
     private var previewStage: some View {
         PreviewStageView(
             matrix: matrix,
+            rsBudget: rsBudget,
             encodeError: encodeError,
             style: style,
             verificationState: verificationState,
@@ -236,22 +238,32 @@ struct ContentView: View {
 
         guard !payload.isEmpty else {
             matrix = nil
+            rsBudget = nil
             encodeError = nil
             verificationState = .idle
             return
         }
 
         do {
+            let currentStyle = style
+            var computedOverlay: QRBakedModuleOverlay?
             let encoded = try QREncoder.encode(
                 text: payload,
-                errorCorrection: style.effectiveErrorCorrection,
-                minVersion: style.effectiveMinVersion
+                errorCorrection: currentStyle.effectiveErrorCorrection,
+                minVersion: currentStyle.effectiveMinVersion,
+                bakedOverlayForMatrix: currentStyle.isBakedIntoModules
+                    ? { previewMatrix in
+                        let overlay = QRBadgeProcessor.bakedOverlay(matrix: previewMatrix, style: currentStyle)
+                        computedOverlay = overlay
+                        return overlay
+                    }
+                    : nil
             )
             matrix = encoded
+            rsBudget = computedOverlay.map { QREncoder.evaluateReedSolomonBudget(matrix: encoded, overlay: $0) }
             encodeError = nil
             verificationState = .checking
 
-            let currentStyle = style
             verificationTask = Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(160))
                 guard !Task.isCancelled else { return }
@@ -265,6 +277,7 @@ struct ContentView: View {
             }
         } catch {
             matrix = nil
+            rsBudget = nil
             encodeError = error.localizedDescription
             verificationState = .idle
         }

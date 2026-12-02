@@ -282,6 +282,45 @@ final class VibeQRTests: XCTestCase {
         XCTAssertEqual(v7State, .verified, "v7 baked-in logo with protected alignment should decode via Vision")
     }
 
+    @MainActor
+    func testLogoAwareMaskOptimizationAndReedSolomonBudgetForLargerBakedLogos() async throws {
+        let payload = "https://github.com/carbocation/vibeqr"
+
+        var style = QRStyleConfiguration()
+        style.badgeKind = .shape
+        style.badgeBuiltInShape = .heart
+        style.badgeRenderStyle = .bakedIn
+        style.badgeScale = 0.45
+
+        let defaultMatrix = try QREncoder.encode(text: payload, errorCorrection: .high, minVersion: 6)
+        let defaultOverlay = try XCTUnwrap(QRBadgeProcessor.bakedOverlay(matrix: defaultMatrix, style: style))
+        let defaultBudget = QREncoder.evaluateReedSolomonBudget(matrix: defaultMatrix, overlay: defaultOverlay)
+        XCTAssertEqual(defaultBudget.numBlocks, 4)
+        XCTAssertEqual(defaultBudget.maxCorrectablePerBlock, 14)
+
+        var optimizedOverlay: QRBakedModuleOverlay?
+        let optimizedMatrix = try QREncoder.encode(
+            text: payload,
+            errorCorrection: .high,
+            minVersion: 6,
+            bakedOverlayForMatrix: { preview in
+                let overlay = QRBadgeProcessor.bakedOverlay(matrix: preview, style: style)
+                optimizedOverlay = overlay
+                return overlay
+            }
+        )
+        let optimizedBudget = QREncoder.evaluateReedSolomonBudget(matrix: optimizedMatrix, overlay: optimizedOverlay)
+        XCTAssertLessThanOrEqual(optimizedBudget.maxBlockErrors, defaultBudget.maxBlockErrors)
+        XCTAssertTrue(optimizedBudget.isDecodable)
+
+        let visionState = await QRScanVerifier.verify(
+            matrix: optimizedMatrix,
+            style: style,
+            expectedPayload: payload
+        )
+        XCTAssertEqual(visionState, .verified, "45% baked-in Heart with logo-aware mask should decode via Vision")
+    }
+
     // MARK: - Payload Builders
 
     func testWiFiPayloadEscaping() {

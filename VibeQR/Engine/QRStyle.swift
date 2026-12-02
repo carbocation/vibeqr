@@ -317,7 +317,7 @@ struct QRStyleConfiguration: Equatable, Sendable {
     }
 
     var effectiveBadgeFraction: Double {
-        let maxFrac = isBakedIntoModules ? 0.30 : 0.26
+        let maxFrac = isBakedIntoModules ? 0.50 : 0.26
         return hasActiveBadge ? min(max(badgeScale, 0.14), maxFrac) : 0
     }
 
@@ -343,6 +343,10 @@ struct QRStyleConfiguration: Equatable, Sendable {
     }
 
     var scannabilityWarnings: [String] {
+        scannabilityWarnings(rsBudget: nil)
+    }
+
+    func scannabilityWarnings(rsBudget: QRReedSolomonBudget?) -> [String] {
         var warnings: [String] = []
         if !transparentBackground {
             if minimumContrastRatio < 3.0 {
@@ -357,7 +361,17 @@ struct QRStyleConfiguration: Equatable, Sendable {
         if quietZone < 2 {
             warnings.append("Quiet zone under 2 modules can make cameras miss the code boundary.")
         }
-        if hasActiveBadge && badgeScale > (isBakedIntoModules ? 0.28 : 0.24) {
+        if isBakedIntoModules, let rsBudget {
+            if !rsBudget.isDecodable {
+                warnings.append(
+                    "Logo exceeds Reed-Solomon error correction (\(rsBudget.maxBlockErrors)/\(rsBudget.maxCorrectablePerBlock) codewords in worst block). Reduce size to scan reliably."
+                )
+            } else if rsBudget.utilization > 0.78 {
+                warnings.append(
+                    "Tight error-correction headroom (\(rsBudget.maxBlockErrors)/\(rsBudget.maxCorrectablePerBlock) codewords used). May need good lighting to scan."
+                )
+            }
+        } else if hasActiveBadge && badgeScale > (isBakedIntoModules ? 0.35 : 0.24) {
             warnings.append("Large center badges reduce error-correction headroom.")
         }
         return warnings

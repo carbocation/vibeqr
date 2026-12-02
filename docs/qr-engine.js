@@ -382,25 +382,124 @@ function drawCodewords(data, size, isFunction, modules) {
   }
 }
 
+function maskInvert(mask, x, y) {
+  switch (mask) {
+    case 0: return (x + y) % 2 === 0;
+    case 1: return y % 2 === 0;
+    case 2: return x % 3 === 0;
+    case 3: return (x + y) % 3 === 0;
+    case 4: return (Math.floor(x / 3) + Math.floor(y / 2)) % 2 === 0;
+    case 5: return ((x * y) % 2) + ((x * y) % 3) === 0;
+    case 6: return (((x * y) % 2) + ((x * y) % 3)) % 2 === 0;
+    case 7: return (((x + y) % 2) + ((x * y) % 3)) % 2 === 0;
+    default: return false;
+  }
+}
+
 function applyMask(mask, size, isFunction, modules) {
   for (let y = 0; y < size; y++) {
     for (let x = 0; x < size; x++) {
       const idx = y * size + x;
       if (isFunction[idx]) continue;
-      let invert = false;
-      switch (mask) {
-        case 0: invert = (x + y) % 2 === 0; break;
-        case 1: invert = y % 2 === 0; break;
-        case 2: invert = x % 3 === 0; break;
-        case 3: invert = (x + y) % 3 === 0; break;
-        case 4: invert = (Math.floor(x / 3) + Math.floor(y / 2)) % 2 === 0; break;
-        case 5: invert = ((x * y) % 2) + ((x * y) % 3) === 0; break;
-        case 6: invert = (((x * y) % 2) + ((x * y) % 3)) % 2 === 0; break;
-        case 7: invert = (((x + y) % 2) + ((x * y) % 3)) % 2 === 0; break;
-      }
-      if (invert) modules[idx] ^= 1;
+      if (maskInvert(mask, x, y)) modules[idx] ^= 1;
     }
   }
+}
+
+function buildInterleavedCodewordBlockMap(version, ecl) {
+  const numBlocks = NUM_ERROR_CORRECTION_BLOCKS[ecl.tableIndex][version - 1];
+  const blockEccLen = ECC_CODEWORDS_PER_BLOCK[ecl.tableIndex][version - 1];
+  const rawCodewords = Math.floor(numRawDataModules(version) / 8);
+  const numShortBlocks = numBlocks - (rawCodewords % numBlocks);
+  const shortBlockLen = Math.floor(rawCodewords / numBlocks);
+  const maxBlockLen = shortBlockLen + 1;
+
+  const cwToBlock = new Uint8Array(rawCodewords);
+  let cw = 0;
+  for (let i = 0; i < maxBlockLen; i++) {
+    for (let j = 0; j < numBlocks; j++) {
+      if (i !== shortBlockLen - blockEccLen || j >= numShortBlocks) {
+        cwToBlock[cw++] = j;
+      }
+    }
+  }
+  return {
+    numBlocks,
+    blockEccLen,
+    rawCodewords,
+    maxCorrectablePerBlock: Math.floor(blockEccLen / 2),
+    cwToBlock,
+  };
+}
+
+function buildDataBitLayout(size, roles, rawCodewords) {
+  const bitCount = rawCodewords * 8;
+  const moduleIndices = new Int32Array(bitCount);
+  let bitIndex = 0;
+  for (let right = size - 1; right >= 1; right -= 2) {
+    if (right === 6) right = 5;
+    for (let vert = 0; vert < size; vert++) {
+      for (let j = 0; j < 2; j++) {
+        const x = right - j;
+        const upward = ((right + 1) & 2) === 0;
+        const y = upward ? size - 1 - vert : vert;
+        const idx = y * size + x;
+        if (roles[idx] === ModuleRole.DATA && bitIndex < bitCount) {
+          moduleIndices[bitIndex++] = idx;
+        }
+      }
+    }
+  }
+  return moduleIndices;
+}
+
+function evaluateCandidateReedSolomonBudget(modules, overlay, blockInfo, dataBitModules) {
+  const { numBlocks, rawCodewords, maxCorrectablePerBlock, cwToBlock } = blockInfo;
+  const blockErrors = new Array(numBlocks).fill(0);
+  let totalCorruptedCodewords = 0;
+
+  if (overlay && (overlay.bakedDark.size > 0 || overlay.cleared.size > 0)) {
+    for (let cw = 0; cw < rawCodewords; cw++) {
+      let corrupted = false;
+      const baseBit = cw * 8;
+      for (let b = 0; b < 8; b++) {
+        const idx = dataBitModules[baseBit + b];
+        const orig = modules[idx];
+        const eff = overlay.bakedDark.has(idx) ? 1 : overlay.cleared.has(idx) ? 0 : orig;
+        if (eff !== orig) {
+          corrupted = true;
+          break;
+        }
+      }
+      if (corrupted) {
+        blockErrors[cwToBlock[cw]]++;
+        totalCorruptedCodewords++;
+      }
+    }
+  }
+
+  let maxBlockErrors = 0;
+  for (let i = 0; i < numBlocks; i++) {
+    if (blockErrors[i] > maxBlockErrors) maxBlockErrors = blockErrors[i];
+  }
+
+  return {
+    numBlocks,
+    maxCorrectablePerBlock,
+    blockErrors,
+    maxBlockErrors,
+    totalCorruptedCodewords,
+    totalCodewords: rawCodewords,
+    utilization: maxBlockErrors / Math.max(maxCorrectablePerBlock, 1),
+    isDecodable: maxBlockErrors <= maxCorrectablePerBlock,
+  };
+}
+
+export function evaluateReedSolomonBudget(matrix, overlay) {
+  const ecl = ErrorCorrectionLevel[matrix.errorCorrection] || ErrorCorrectionLevel.M;
+  const blockInfo = buildInterleavedCodewordBlockMap(matrix.version, ecl);
+  const dataBitModules = buildDataBitLayout(matrix.size, matrix.roles, blockInfo.rawCodewords);
+  return evaluateCandidateReedSolomonBudget(matrix.modules, overlay, blockInfo, dataBitModules);
 }
 
 function finderPenaltyCountPatterns(h) {
@@ -558,7 +657,11 @@ export function centerCutoutRange(size, badgeFraction) {
   return rect ? { min: rect.minX, max: rect.maxX } : null;
 }
 
-export function encodeQR(text, errorCorrectionKey = 'M', { boostEcl = false, minVersion = 1 } = {}) {
+export function encodeQR(
+  text,
+  errorCorrectionKey = 'M',
+  { boostEcl = false, minVersion = 1, bakedOverlayForMatrix = null } = {}
+) {
   if (!text || text.length === 0) {
     throw new Error('Enter some content to generate a QR code.');
   }
@@ -629,7 +732,21 @@ export function encodeQR(text, errorCorrectionKey = 'M', { boostEcl = false, min
   drawFunctionPatterns(version, size, effectiveEcl, baseModules, isFunction, roles);
   drawCodewords(allCodewords, size, isFunction, baseModules);
 
+  let bakedOverlay = null;
+  let blockInfo = null;
+  let dataBitModules = null;
+  if (typeof bakedOverlayForMatrix === 'function') {
+    const previewMatrix = makeMatrixObject(version, size, effectiveEcl.id, 0, mode, baseModules, roles);
+    bakedOverlay = bakedOverlayForMatrix(previewMatrix);
+    if (bakedOverlay && (bakedOverlay.bakedDark.size > 0 || bakedOverlay.cleared.size > 0)) {
+      blockInfo = buildInterleavedCodewordBlockMap(version, effectiveEcl);
+      dataBitModules = buildDataBitLayout(size, roles, blockInfo.rawCodewords);
+    }
+  }
+
   let bestMask = 0;
+  let bestMaxBlockErrors = Infinity;
+  let bestTotalErrors = Infinity;
   let bestPenalty = Infinity;
   let bestModules = baseModules;
 
@@ -638,24 +755,44 @@ export function encodeQR(text, errorCorrectionKey = 'M', { boostEcl = false, min
     applyMask(mask, size, isFunction, candidate);
     drawFormatBits(effectiveEcl, mask, size, candidate, isFunction, roles);
     const penalty = penaltyScore(candidate, size);
-    if (penalty < bestPenalty) {
+
+    if (blockInfo && dataBitModules && bakedOverlay) {
+      const budget = evaluateCandidateReedSolomonBudget(candidate, bakedOverlay, blockInfo, dataBitModules);
+      if (
+        budget.maxBlockErrors < bestMaxBlockErrors ||
+        (budget.maxBlockErrors === bestMaxBlockErrors && budget.totalCorruptedCodewords < bestTotalErrors) ||
+        (budget.maxBlockErrors === bestMaxBlockErrors &&
+          budget.totalCorruptedCodewords === bestTotalErrors &&
+          penalty < bestPenalty)
+      ) {
+        bestMaxBlockErrors = budget.maxBlockErrors;
+        bestTotalErrors = budget.totalCorruptedCodewords;
+        bestPenalty = penalty;
+        bestMask = mask;
+        bestModules = candidate;
+      }
+    } else if (penalty < bestPenalty) {
       bestPenalty = penalty;
       bestMask = mask;
       bestModules = candidate;
     }
   }
 
+  return makeMatrixObject(version, size, effectiveEcl.id, bestMask, mode, bestModules, roles);
+}
+
+function makeMatrixObject(version, size, errorCorrection, mask, mode, modules, roles) {
   return {
     version,
     size,
-    errorCorrection: effectiveEcl.id,
-    mask: bestMask,
+    errorCorrection,
+    mask,
     mode,
-    modules: bestModules,
+    modules,
     roles,
     isDark(x, y) {
       if (x < 0 || x >= size || y < 0 || y >= size) return false;
-      return bestModules[y * size + x] === 1;
+      return modules[y * size + x] === 1;
     },
     role(x, y) {
       if (x < 0 || x >= size || y < 0 || y >= size) return ModuleRole.SEPARATOR;

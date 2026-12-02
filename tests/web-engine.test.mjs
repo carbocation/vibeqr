@@ -1,15 +1,23 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { encodeQR, ModuleRole, centerCutout, centerCutoutRange } from '../docs/qr-engine.js';
+import {
+  encodeQR,
+  evaluateReedSolomonBudget,
+  ModuleRole,
+  centerCutout,
+  centerCutoutRange,
+} from '../docs/qr-engine.js';
 import { buildPayload, suggestedFileStem } from '../docs/qr-payload.js';
 import {
   BUILT_IN_SHAPES,
   STYLE_PRESETS,
   analyzeScannability,
+  bakedOverlayForStyle,
   buildBakedOverlayFromMask,
   classifyInkMask,
   contrastRatio,
   renderSVG,
+  sampleBuiltInShapeToModuleMask,
 } from '../docs/qr-renderer.js';
 
 test('selects optimal QR encoding modes and versions', () => {
@@ -306,4 +314,76 @@ test('protects alignment modules in baked overlays while preserving logo contour
     v6Cutout.width * v6Cutout.height,
     'v6 centered logo remains 100% uninterrupted by alignment patterns'
   );
+});
+
+test('evaluates Reed-Solomon budget and optimizes mask for larger baked-in logos', () => {
+  const payload = 'https://github.com/carbocation/vibeqr';
+  const style = {
+    errorCorrection: 'H',
+    foregroundColor: '#141724',
+    backgroundColor: '#FFFFFF',
+    useGradient: false,
+    useCustomEyeColor: false,
+    transparentBackground: false,
+    quietZone: 4,
+    badgeKind: 'shape',
+    badgeBuiltInShape: 'heart',
+    badgeRenderStyle: 'bakedIn',
+    badgeScale: 0.5,
+    badgeInvert: false,
+  };
+
+  // Without logo-aware mask optimization, a 50% (21x21) v6 heart exceeds RS-H on the default mask
+  const defaultMatrix = encodeQR(payload, 'H', { minVersion: 6 });
+  const defaultOverlay = bakedOverlayForStyle(defaultMatrix, style);
+  const defaultBudget = evaluateReedSolomonBudget(defaultMatrix, defaultOverlay);
+  assert.equal(defaultBudget.numBlocks, 4);
+  assert.equal(defaultBudget.maxCorrectablePerBlock, 14);
+
+  // With logo-aware mask optimization, the chosen mask fits within RS-H (<= 14/block)
+  let optimizedOverlay = null;
+  const optimizedMatrix = encodeQR(payload, 'H', {
+    minVersion: 6,
+    bakedOverlayForMatrix: (preview) => {
+      optimizedOverlay = bakedOverlayForStyle(preview, style);
+      return optimizedOverlay;
+    },
+  });
+  const optimizedBudget = evaluateReedSolomonBudget(optimizedMatrix, optimizedOverlay);
+  assert.ok(
+    optimizedBudget.maxBlockErrors <= defaultBudget.maxBlockErrors,
+    'logo-aware mask must not increase worst-block errors'
+  );
+  assert.ok(
+    optimizedBudget.maxBlockErrors < defaultBudget.maxBlockErrors ||
+      optimizedBudget.totalCorruptedCodewords <= defaultBudget.totalCorruptedCodewords
+  );
+  assert.equal(optimizedBudget.isDecodable, true, '50% v6 heart should become RS-decodable with mask optimization');
+
+  // Verify exact RS-aware scannability warnings
+  const overAnalysis = analyzeScannability(style, {
+    ...optimizedBudget,
+    maxBlockErrors: 15,
+    utilization: 15 / 14,
+    isDecodable: false,
+  });
+  assert.ok(overAnalysis.warnings.some((w) => w.includes('exceeds Reed-Solomon')));
+
+  const comfortableAnalysis = analyzeScannability(style, {
+    ...optimizedBudget,
+    maxBlockErrors: 9,
+    utilization: 9 / 14,
+    isDecodable: true,
+  });
+  assert.equal(comfortableAnalysis.warnings.length, 0);
+
+  // Also verify direct custom cutout mask optimization never degrades worst-block RS errors
+  const cut = centerCutout(defaultMatrix.size, 0.45, 1.0);
+  const heartMask = sampleBuiltInShapeToModuleMask('heart', cut.width, cut.height, false);
+  const opt45 = encodeQR(payload, 'H', {
+    minVersion: 6,
+    bakedOverlayForMatrix: (preview) => buildBakedOverlayFromMask(preview, cut, heartMask),
+  });
+  const bud45 = evaluateReedSolomonBudget(opt45, buildBakedOverlayFromMask(opt45, cut, heartMask));
+  assert.equal(bud45.isDecodable, true);
 });

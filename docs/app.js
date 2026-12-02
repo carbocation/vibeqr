@@ -1,9 +1,10 @@
-import { encodeQR } from './qr-engine.js';
+import { encodeQR, evaluateReedSolomonBudget } from './qr-engine.js';
 import { buildPayload, suggestedFileStem } from './qr-payload.js';
 import {
   BUILT_IN_SHAPES,
   STYLE_PRESETS,
   analyzeScannability,
+  bakedOverlayForStyle,
   effectiveErrorCorrection,
   effectiveMinVersion,
   hasActiveBadge,
@@ -110,7 +111,7 @@ function updateECLAndBadgeControls() {
   const baked = isBakedIntoModules(state.style);
   el('plate-shape-row').classList.toggle('hidden', baked);
   const scaleInput = el('badge-scale');
-  scaleInput.max = baked ? '30' : '26';
+  scaleInput.max = baked ? '50' : '26';
   if (!baked && Number(scaleInput.value) > 26) {
     scaleInput.value = '26';
     state.style.badgeScale = 0.26;
@@ -119,7 +120,7 @@ function updateECLAndBadgeControls() {
   updateRangeProgress(scaleInput);
 
   el('badge-geometry-hint').textContent = baked
-    ? 'Bakes your two-tone logo directly into the QR module grid with a 1-module halo and High (30%) error correction.'
+    ? 'Bakes your two-tone logo into the QR module grid with a 1-module halo, logo-aware mask optimization, and live Reed-Solomon headroom checks.'
     : "Preserves your logo's aspect ratio within the same error-correction area budget and upgrades error correction to High (30%).";
 
   el('logo-style-controls').classList.toggle('hidden', !state.style.badgeImageDataUrl);
@@ -133,8 +134,8 @@ function updateECLAndBadgeControls() {
   el('logo-invert').checked = state.style.badgeInvert;
 }
 
-async function verifyScannability(matrix, payload, styleSnapshot, badgeImgSnapshot, seq) {
-  const analysis = analyzeScannability(styleSnapshot);
+async function verifyScannability(matrix, payload, styleSnapshot, badgeImgSnapshot, seq, rsBudget = null) {
+  const analysis = analyzeScannability(styleSnapshot, rsBudget);
   const badgeEl = el('scan-status');
   const contrastEl = el('contrast-meta');
   const warnEl = el('warning-line');
@@ -180,8 +181,8 @@ async function verifyScannability(matrix, payload, styleSnapshot, badgeImgSnapsh
     }
   }
 
-  if (analysis.minContrast < 3.0 && !styleSnapshot.transparentBackground) {
-    badgeEl.textContent = '⚠ Low contrast';
+  if ((analysis.minContrast < 3.0 && !styleSnapshot.transparentBackground) || (rsBudget && !rsBudget.isDecodable)) {
+    badgeEl.textContent = rsBudget && !rsBudget.isDecodable ? '⚠ Over RS limit' : '⚠ Low contrast';
     badgeEl.className = 'status-badge error';
   } else if (analysis.warnings.length > 0) {
     badgeEl.textContent = '⚠ Check warnings';
@@ -219,7 +220,19 @@ function regenerate() {
   try {
     const ecl = effectiveErrorCorrection(state.style);
     const minVersion = effectiveMinVersion(state.style);
-    const matrix = encodeQR(payload, ecl, { minVersion });
+    let computedOverlay = null;
+    const matrix = encodeQR(payload, ecl, {
+      minVersion,
+      bakedOverlayForMatrix: isBakedIntoModules(state.style)
+        ? (previewMatrix) => {
+            computedOverlay = bakedOverlayForStyle(previewMatrix, state.style, {
+              badgeImageElement: state.badgeImageElement,
+            });
+            return computedOverlay;
+          }
+        : null,
+    });
+    const rsBudget = computedOverlay ? evaluateReedSolomonBudget(matrix, computedOverlay) : null;
     state.matrix = matrix;
     const svg = renderSVG(matrix, state.style, state.exportSize, {
       badgeImageElement: state.badgeImageElement,
@@ -234,13 +247,14 @@ function regenerate() {
     card.classList.remove('hidden');
     pill.classList.remove('hidden');
     empty.classList.add('hidden');
-    el('qr-meta').textContent = `v${matrix.version} · ${matrix.size}×${matrix.size} · EC ${matrix.errorCorrection}`;
+    const rsMeta = rsBudget ? ` · RS ${rsBudget.maxBlockErrors}/${rsBudget.maxCorrectablePerBlock}` : '';
+    el('qr-meta').textContent = `v${matrix.version} · ${matrix.size}×${matrix.size} · EC ${matrix.errorCorrection}${rsMeta}`;
     setExportEnabled(true);
 
     verifySeq += 1;
     const seq = verifySeq;
     const snapshot = { ...state.style };
-    verifyScannability(matrix, payload, snapshot, state.badgeImageElement, seq);
+    verifyScannability(matrix, payload, snapshot, state.badgeImageElement, seq, rsBudget);
   } catch (err) {
     state.matrix = null;
     state.lastSVG = '';

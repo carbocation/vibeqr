@@ -218,7 +218,7 @@ export function effectiveMinVersion(style) {
 }
 
 export function effectiveBadgeFraction(style) {
-  const maxFrac = isBakedIntoModules(style) ? 0.3 : 0.26;
+  const maxFrac = isBakedIntoModules(style) ? 0.5 : 0.26;
   return hasActiveBadge(style) ? Math.min(Math.max(style.badgeScale, 0.14), maxFrac) : 0;
 }
 
@@ -234,7 +234,7 @@ export function effectiveBadgeAspectRatio(style) {
   return 1.0;
 }
 
-export function analyzeScannability(style) {
+export function analyzeScannability(style, rsBudget = null) {
   let minContrast = contrastRatio(style.foregroundColor, style.backgroundColor);
   if (style.useGradient) {
     minContrast = Math.min(minContrast, contrastRatio(style.gradientEndColor, style.backgroundColor));
@@ -262,11 +262,21 @@ export function analyzeScannability(style) {
   if (style.quietZone < 2) {
     warnings.push('Quiet zone under 2 modules can make cameras miss the code boundary.');
   }
-  if (hasActiveBadge(style) && style.badgeScale > (isBakedIntoModules(style) ? 0.28 : 0.24)) {
+  if (isBakedIntoModules(style) && rsBudget) {
+    if (!rsBudget.isDecodable) {
+      warnings.push(
+        `Logo exceeds Reed-Solomon error correction (${rsBudget.maxBlockErrors}/${rsBudget.maxCorrectablePerBlock} codewords in worst block). Reduce size to scan reliably.`
+      );
+    } else if (rsBudget.utilization > 0.78) {
+      warnings.push(
+        `Tight error-correction headroom (${rsBudget.maxBlockErrors}/${rsBudget.maxCorrectablePerBlock} codewords used). May need good lighting to scan.`
+      );
+    }
+  } else if (hasActiveBadge(style) && style.badgeScale > (isBakedIntoModules(style) ? 0.35 : 0.24)) {
     warnings.push('Large center badges reduce error-correction headroom.');
   }
 
-  return { minContrast, isInverted, warnings };
+  return { minContrast, isInverted, warnings, rsBudget };
 }
 
 // MARK: - Two-Tone Thresholding & Baked Module Overlay (mirrors QRBadgeProcessor.swift)
@@ -640,6 +650,35 @@ function isRenderedDark(matrix, x, y, plateCutout, bakedOverlay) {
   return matrix.isDark(x, y);
 }
 
+export function bakedOverlayForStyle(matrix, style, { badgeImageElement = null } = {}) {
+  if (!isBakedIntoModules(style)) return null;
+  const cutout = centerCutout(
+    matrix.size,
+    effectiveBadgeFraction(style),
+    effectiveBadgeAspectRatio(style)
+  );
+  if (!cutout) return null;
+
+  let mask = null;
+  if (style.badgeKind === 'shape') {
+    mask = sampleBuiltInShapeToModuleMask(
+      style.badgeBuiltInShape || 'heart',
+      cutout.width,
+      cutout.height,
+      Boolean(style.badgeInvert)
+    );
+  } else if (style.badgeKind === 'image' && badgeImageElement) {
+    mask = sampleImageToModuleMask(
+      badgeImageElement,
+      cutout.width,
+      cutout.height,
+      style.badgeThreshold ?? 0.5,
+      Boolean(style.badgeInvert)
+    );
+  }
+  return mask ? buildBakedOverlayFromMask(matrix, cutout, mask) : null;
+}
+
 export function renderSVG(matrix, style, pixelSize = 1024, { badgeImageElement = null } = {}) {
   const metrics = computeLayout(matrix, style);
   const unit = 10;
@@ -654,26 +693,7 @@ export function renderSVG(matrix, style, pixelSize = 1024, { badgeImageElement =
 
   if (cutout) {
     if (isBakedIntoModules(style)) {
-      let mask = null;
-      if (style.badgeKind === 'shape') {
-        mask = sampleBuiltInShapeToModuleMask(
-          style.badgeBuiltInShape || 'heart',
-          cutout.width,
-          cutout.height,
-          Boolean(style.badgeInvert)
-        );
-      } else if (style.badgeKind === 'image' && badgeImageElement) {
-        mask = sampleImageToModuleMask(
-          badgeImageElement,
-          cutout.width,
-          cutout.height,
-          style.badgeThreshold ?? 0.5,
-          Boolean(style.badgeInvert)
-        );
-      }
-      if (mask) {
-        bakedOverlay = buildBakedOverlayFromMask(matrix, cutout, mask);
-      }
+      bakedOverlay = bakedOverlayForStyle(matrix, style, { badgeImageElement });
     } else {
       plateCutout = cutout;
     }

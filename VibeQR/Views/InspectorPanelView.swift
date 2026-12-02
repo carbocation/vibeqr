@@ -491,16 +491,21 @@ struct InspectorPanelView: View {
                             Text("Size")
                                 .font(.callout)
                             Spacer()
-                            Text("\(Int(round(style.badgeScale * 100)))%")
+                            Text("\(Int(round(style.effectiveBadgeFraction * 100)))%")
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
                         }
-                        Slider(value: $style.badgeScale, in: 0.14...(style.isBakedIntoModules ? 0.30 : 0.26))
+                        Slider(value: $style.badgeScale, in: 0.14...(style.isBakedIntoModules ? 0.50 : 0.26))
+                    }
+                    .onChange(of: style.isBakedIntoModules) { _, isBaked in
+                        if !isBaked && style.badgeScale > 0.26 {
+                            style.badgeScale = 0.26
+                        }
                     }
 
                     Text(
                         style.isBakedIntoModules
-                            ? "Bakes your two-tone logo directly into the QR module grid with a 1-module halo and High (30%) error correction."
+                            ? "Bakes your two-tone logo into the QR module grid with a 1-module halo, logo-aware mask optimization, and live Reed-Solomon headroom checks."
                             : "Preserves your logo's aspect ratio within the same error-correction area budget and upgrades error correction to High (30%)."
                     )
                     .font(.caption)
